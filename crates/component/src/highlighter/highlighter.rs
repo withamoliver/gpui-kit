@@ -37,6 +37,32 @@ const DEFERRED_PARSE_BUDGET: Duration = Duration::from_millis(4);
 /// Budget of one injection layer when the caller bounded the parse. A layer
 /// past it is dropped; an unbounded parse gives its layers no budget either.
 pub(crate) const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
+/// The priority a capture's pattern gets when it sets none. The
+/// nvim-treesitter convention, whose queries raise a pattern above (101)
+/// or lower it below (90) the others by setting `#set! "priority"`
+/// against this default.
+const DEFAULT_CAPTURE_PRIORITY: i32 = 100;
+
+/// The `#set!` properties of a query pattern that the highlighter
+/// honours: `priority` (higher wins where captures overlap, as Neovim
+/// resolves it) and `highlight.allow-overlap` (the pattern's captures
+/// combine with the ones they overlap instead of competing with them).
+fn pattern_properties(query: &Query, pattern_index: usize) -> (i32, bool) {
+    let mut priority = DEFAULT_CAPTURE_PRIORITY;
+    let mut overlap = false;
+    for prop in query.property_settings(pattern_index) {
+        match prop.key.as_ref() {
+            "priority" => {
+                if let Some(value) = prop.value.as_deref().and_then(|v| v.parse::<i32>().ok()) {
+                    priority = value;
+                }
+            }
+            "highlight.allow-overlap" => overlap = true,
+            _ => {}
+        }
+    }
+    (priority, overlap)
+}
 
 /// A syntax highlighter that supports incremental parsing, multiline text,
 /// and caching of highlight results.
@@ -354,13 +380,27 @@ struct HighlightItem {
     range: Range<usize>,
     /// The highlight name, like `function`, `string`, `comment`, etc.
     name: SharedString,
+    /// The `#set! "priority"` of the pattern that produced the capture
+    /// ([`DEFAULT_CAPTURE_PRIORITY`] when the pattern sets none).
+    priority: i32,
+    /// Whether the pattern set `highlight.allow-overlap`: the capture
+    /// combines with the ones it overlaps instead of competing with
+    /// them.
+    overlap: bool,
 }
 
 impl HighlightItem {
-    pub fn new(range: Range<usize>, name: impl Into<SharedString>) -> Self {
+    pub fn new(
+        range: Range<usize>,
+        name: impl Into<SharedString>,
+        priority: i32,
+        overlap: bool,
+    ) -> Self {
         Self {
             range,
             name: name.into(),
+            priority,
+            overlap,
         }
     }
 }
@@ -1296,10 +1336,8 @@ impl SyntaxHighlighter {
 
             let mut last_end = 0usize;
             while let Some(m) = matches.next() {
-                let allow_overlapping_captures = query
-                    .property_settings(m.pattern_index)
-                    .iter()
-                    .any(|prop| prop.key.as_ref() == "highlight.allow-overlap");
+                let (priority, allow_overlapping_captures) =
+                    pattern_properties(query, m.pattern_index);
 
                 for cap in m.captures {
                     let node_range = cap.node.start_byte()..cap.node.end_byte();
@@ -1315,6 +1353,8 @@ impl SyntaxHighlighter {
                         injection_highlights.push(HighlightItem::new(
                             node_range,
                             SharedString::from(highlight_name.to_string()),
+                            priority,
+                            allow_overlapping_captures,
                         ));
                     }
                 }
@@ -1327,6 +1367,7 @@ impl SyntaxHighlighter {
         let mut matches = query_cursor.matches(query, root_node, TextProvider(source));
 
         while let Some(query_match) = matches.next() {
+            let (priority, overlap) = pattern_properties(query, query_match.pattern_index);
             for cap in query_match.captures {
                 let node = cap.node;
 
@@ -1337,22 +1378,12 @@ impl SyntaxHighlighter {
                 let node_range: Range<usize> = node.start_byte()..node.end_byte();
                 let highlight_name = SharedString::from(highlight_name.to_string());
 
-                // Merge near range and same highlight name
-                let last_item = highlights.last();
-                let last_range = last_item.map(|item| &item.range).unwrap_or(&(0..0));
-                let last_highlight_name = last_item.map(|item| item.name.clone());
-
-                if last_range == &node_range {
-                    // case:
-                    // last_range: 213..220, last_highlight_name: Some("property")
-                    // last_range: 213..220, last_highlight_name: Some("string")
-                    highlights.push(HighlightItem::new(
-                        node_range,
-                        last_highlight_name.unwrap_or(highlight_name),
-                    ));
-                } else {
-                    highlights.push(HighlightItem::new(node_range, highlight_name));
-                }
+                highlights.push(HighlightItem::new(
+                    node_range,
+                    highlight_name,
+                    priority,
+                    overlap,
+                ));
             }
         }
 
@@ -1416,15 +1447,17 @@ impl SyntaxHighlighter {
         range: &Range<usize>,
         theme: &dyn gpui_base::input::HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let mut styles = vec![];
         let start_offset = range.start;
 
         self.parse_deferred_injections(range);
         let highlights = self.match_styles(range.clone());
 
-        // let mut iter_count = 0;
+        // Resolve each capture through the theme, keeping the names the
+        // resolver has no style for (they fall through to the enclosing
+        // capture) distinct from the ones it styles with nothing (they
+        // win as the innermost capture).
+        let mut captures: Vec<ResolvedCapture> = Vec::with_capacity(highlights.len());
         for item in highlights {
-            // iter_count += 1;
             let node_range = &item.range;
             let name = &item.name;
 
@@ -1444,15 +1477,20 @@ impl SyntaxHighlighter {
                 continue;
             }
 
-            styles.push((node_range, theme.style(name.as_ref()).unwrap_or_default()));
+            captures.push(ResolvedCapture {
+                range: node_range,
+                style: theme.style(name.as_ref()),
+                priority: item.priority,
+                overlap: item.overlap,
+            });
         }
 
-        // If the matched styles is empty, return a default range.
-        if styles.len() == 0 {
+        // If no capture matched, return a default range.
+        if captures.is_empty() {
             return vec![(start_offset..range.end, HighlightStyle::default())];
         }
 
-        let styles = unique_styles(&range, styles);
+        let styles = resolve_styles(&range, captures);
 
         // NOTE: DO NOT remove this comment, it is used for debugging.
         // for style in &styles {
@@ -1504,38 +1542,45 @@ fn drop_in_background(value: impl Send + 'static) {
     }
 }
 
-/// To merge intersection ranges, let the subsequent range cover
-/// the previous overlapping range and split the previous range.
+/// A capture resolved through the theme: `style` is `None` when the
+/// resolver has no style for the capture's name.
+struct ResolvedCapture {
+    range: Range<usize>,
+    style: Option<HighlightStyle>,
+    priority: i32,
+    overlap: bool,
+}
+
+/// Resolves overlapping captures the way the tree-sitter ecosystem does,
+/// instead of merging every active capture's style into one.
 ///
-/// From:
-///
-/// AA
-///   BBB
-///    CCCCC
-///      DD
-///         EEEE
-///
-/// To:
-///
-/// AABCCDDCEEEE
-pub(crate) fn unique_styles(
+/// For each region of the range, the winner among the captures covering
+/// it is the innermost (latest-starting) capture whose name the resolver
+/// returns a style for; names with no style fall through to the
+/// enclosing capture. Ties at the same start go to the capture of the
+/// last pattern, and a pattern's `#set! "priority"` (the nvim-treesitter
+/// convention, [`DEFAULT_CAPTURE_PRIORITY`] when unset) outranks both
+/// where it is set, as Neovim resolves it. Captures of patterns that set
+/// `highlight.allow-overlap` do not compete: their styles combine with
+/// the winner's, which markdown's nested emphasis needs.
+fn resolve_styles(
     total_range: &Range<usize>,
-    styles: Vec<(Range<usize>, HighlightStyle)>,
+    captures: Vec<ResolvedCapture>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let styles: Vec<_> = styles
+    let captures: Vec<_> = captures
         .into_iter()
-        .filter(|(range, _)| !range.is_empty())
+        .filter(|capture| !capture.range.is_empty())
         .collect();
 
-    if styles.is_empty() {
-        return styles;
+    if captures.is_empty() {
+        return Vec::new();
     }
 
-    // Create intervals: (position, is_start, style_index)
-    let mut intervals: Vec<(usize, bool, usize)> = Vec::with_capacity(styles.len() * 2 + 2);
-    for (i, (range, _)) in styles.iter().enumerate() {
-        intervals.push((range.start, true, i));
-        intervals.push((range.end, false, i));
+    // Create intervals: (position, is_start, capture_index)
+    let mut intervals: Vec<(usize, bool, usize)> = Vec::with_capacity(captures.len() * 2 + 2);
+    for (i, capture) in captures.iter().enumerate() {
+        intervals.push((capture.range.start, true, i));
+        intervals.push((capture.range.end, false, i));
     }
 
     intervals.push((total_range.start, true, usize::MAX));
@@ -1547,37 +1592,29 @@ pub(crate) fn unique_styles(
 
     // Track significant intervals (where style ranges end) for merging decisions
     let mut significant_intervals: BTreeSet<usize> = BTreeSet::new();
-    for (range, _) in &styles {
-        significant_intervals.insert(range.end);
+    for capture in &captures {
+        significant_intervals.insert(capture.range.end);
     }
 
     let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut active_styles: Vec<usize> = Vec::new();
+    let mut active_captures: Vec<usize> = Vec::new();
     let mut last_pos = total_range.start;
 
-    for (pos, is_start, style_idx) in intervals {
+    for (pos, is_start, capture_idx) in intervals {
         // Skip total_range boundaries in active set management
-        let is_boundary = style_idx == usize::MAX;
+        let is_boundary = capture_idx == usize::MAX;
 
         if pos > last_pos {
             let interval = last_pos..pos;
-            let combined_style = if active_styles.is_empty() {
-                HighlightStyle::default()
-            } else {
-                let mut combined = HighlightStyle::default();
-                for &idx in &active_styles {
-                    merge_highlight_style(&mut combined, &styles[idx].1);
-                }
-                combined
-            };
-            result.push((interval, combined_style));
+            let style = region_style(&captures, &active_captures);
+            result.push((interval, style));
         }
 
         if !is_boundary {
             if is_start {
-                active_styles.push(style_idx);
+                active_captures.push(capture_idx);
             } else {
-                active_styles.retain(|&i| i != style_idx);
+                active_captures.retain(|&i| i != capture_idx);
             }
         }
 
@@ -1601,6 +1638,31 @@ pub(crate) fn unique_styles(
     }
 
     merged
+}
+
+/// The style of one atomic region: the winner among the active captures
+/// — the mapped one with the highest `priority`, then the latest start,
+/// then the last pattern — with the styles of the active
+/// `highlight.allow-overlap` captures combined under it.
+fn region_style(captures: &[ResolvedCapture], active: &[usize]) -> HighlightStyle {
+    let winner = active
+        .iter()
+        .copied()
+        .filter(|&i| captures[i].style.is_some())
+        .max_by_key(|&i| (captures[i].priority, captures[i].range.start, i));
+    let mut combined = HighlightStyle::default();
+    for &i in active {
+        let capture = &captures[i];
+        if capture.overlap && Some(i) != winner {
+            if let Some(style) = &capture.style {
+                merge_highlight_style(&mut combined, style);
+            }
+        }
+    }
+    if let Some(style) = winner.and_then(|i| captures[i].style.as_ref()) {
+        merge_highlight_style(&mut combined, style);
+    }
+    combined
 }
 
 /// Merge other style (Other on top)
@@ -1634,6 +1696,7 @@ mod tests {
 
     use super::*;
     use crate::Colorize as _;
+    use crate::highlighter::GrammarConfig;
 
     fn color_style(color: Hsla) -> HighlightStyle {
         let mut style = HighlightStyle::default();
@@ -1746,10 +1809,37 @@ mod tests {
         })
     }
 
-    #[track_caller]
-    fn assert_unique_styles(
+    fn capture(range: Range<usize>, style: Option<HighlightStyle>) -> ResolvedCapture {
+        ResolvedCapture {
+            range,
+            style,
+            priority: DEFAULT_CAPTURE_PRIORITY,
+            overlap: false,
+        }
+    }
+
+    fn prioritized(
         range: Range<usize>,
-        left: Vec<(Range<usize>, HighlightStyle)>,
+        style: Option<HighlightStyle>,
+        priority: i32,
+    ) -> ResolvedCapture {
+        ResolvedCapture {
+            priority,
+            ..capture(range, style)
+        }
+    }
+
+    fn overlapping_capture(range: Range<usize>, style: Option<HighlightStyle>) -> ResolvedCapture {
+        ResolvedCapture {
+            overlap: true,
+            ..capture(range, style)
+        }
+    }
+
+    #[track_caller]
+    fn assert_resolve_styles(
+        range: Range<usize>,
+        left: Vec<ResolvedCapture>,
         right: Vec<(Range<usize>, HighlightStyle)>,
     ) {
         fn color_name(c: Option<Hsla>) -> String {
@@ -1769,7 +1859,7 @@ mod tests {
             }
         }
 
-        let left = unique_styles(&range, left);
+        let left = resolve_styles(&range, left);
         if left.len() != right.len() {
             println!("\n---------------------------------------------");
             for (range, style) in left.iter() {
@@ -2399,24 +2489,27 @@ $x = 1;
     }
 
     #[test]
-    fn test_unique_styles() {
+    fn test_resolve_styles() {
         let red = color_style(gpui::red());
         let green = color_style(gpui::green());
         let blue = color_style(gpui::blue());
         let clean = HighlightStyle::default();
 
-        assert_unique_styles(
+        // The shape of the old merge: overlapping captures resolve so the
+        // latest-starting mapped capture wins, and regions with no active
+        // capture fall back to the default style.
+        assert_resolve_styles(
             0..65,
             vec![
-                (2..10, clean),
-                (2..10, clean),
-                (5..11, red),
-                (2..6, clean),
-                (10..15, green),
-                (15..30, clean),
-                (29..35, blue),
-                (35..40, green),
-                (45..60, blue),
+                capture(2..10, Some(clean)),
+                capture(2..10, Some(clean)),
+                capture(5..11, Some(red)),
+                capture(2..6, Some(clean)),
+                capture(10..15, Some(green)),
+                capture(15..30, Some(clean)),
+                capture(29..35, Some(blue)),
+                capture(35..40, Some(green)),
+                capture(45..60, Some(blue)),
             ],
             vec![
                 (0..5, clean),
@@ -2434,10 +2527,210 @@ $x = 1;
             ],
         );
 
-        assert_unique_styles(
+        // Empty ranges are dropped.
+        assert_resolve_styles(
             0..10,
-            vec![(2..2, red), (4..6, green)],
+            vec![capture(2..2, Some(red)), capture(4..6, Some(green))],
             vec![(0..4, clean), (4..6, green), (6..10, clean)],
+        );
+
+        // The innermost capture that resolves to a style with no colour
+        // still wins: it renders plain instead of letting the enclosing
+        // capture's colour bleed over it.
+        assert_resolve_styles(
+            0..12,
+            vec![capture(2..10, Some(blue)), capture(4..6, Some(clean))],
+            vec![
+                (0..2, clean),
+                (2..4, blue),
+                (4..6, clean),
+                (6..10, blue),
+                (10..12, clean),
+            ],
+        );
+
+        // A name the resolver has no style for falls through to the
+        // enclosing capture.
+        assert_resolve_styles(
+            0..12,
+            vec![capture(2..10, Some(blue)), capture(4..6, None)],
+            vec![(0..2, clean), (2..6, blue), (6..10, blue), (10..12, clean)],
+        );
+
+        // Captures at the same start tie to the last pattern.
+        assert_resolve_styles(
+            0..10,
+            vec![capture(4..6, Some(red)), capture(4..6, Some(green))],
+            vec![(0..4, clean), (4..6, green), (6..10, clean)],
+        );
+
+        // A set priority outranks both the innermost and the last
+        // pattern, the way Neovim resolves it.
+        assert_resolve_styles(
+            0..12,
+            vec![
+                prioritized(2..10, Some(red), 101),
+                capture(4..6, Some(blue)),
+            ],
+            vec![(0..2, clean), (2..6, red), (6..10, red), (10..12, clean)],
+        );
+
+        assert_resolve_styles(
+            0..12,
+            vec![
+                capture(4..6, Some(red)),
+                prioritized(2..10, Some(blue), 101),
+            ],
+            vec![(0..2, clean), (2..6, blue), (6..10, blue), (10..12, clean)],
+        );
+    }
+
+    /// Captures of patterns that set `highlight.allow-overlap` combine
+    /// with the resolved winner instead of competing with it, which
+    /// markdown's nested emphasis needs.
+    #[test]
+    fn test_resolve_styles_combines_overlap_enabled_captures() {
+        let mut bold = HighlightStyle::default();
+        bold.font_weight = Some(gpui::FontWeight::BOLD);
+        let mut italic = HighlightStyle::default();
+        italic.font_style = Some(gpui::FontStyle::Italic);
+        let green = color_style(gpui::green());
+        let clean = HighlightStyle::default();
+
+        // Two overlap-enabled captures nest: bold and italic combine.
+        let styles = resolve_styles(
+            &(0..12),
+            vec![
+                overlapping_capture(2..10, Some(bold)),
+                overlapping_capture(4..6, Some(italic)),
+            ],
+        );
+        let nested = styles
+            .iter()
+            .find(|(range, _)| *range == (4..6))
+            .expect("the inner region is its own range");
+        assert_eq!(nested.1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(nested.1.font_style, Some(gpui::FontStyle::Italic));
+
+        // An overlap-enabled capture combines with a resolved winner
+        // inside it.
+        let styles = resolve_styles(
+            &(0..12),
+            vec![
+                overlapping_capture(2..10, Some(bold)),
+                capture(4..6, Some(green)),
+            ],
+        );
+        let nested = styles
+            .iter()
+            .find(|(range, _)| *range == (4..6))
+            .expect("the inner region is its own range");
+        assert_eq!(nested.1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(nested.1.color, Some(gpui::green()));
+        let outer = styles
+            .iter()
+            .find(|(range, _)| *range == (2..4))
+            .expect("the outer region is its own range");
+        assert_eq!(outer.1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(outer.1.color, None);
+        assert_eq!(
+            styles.last().map(|(range, _)| range.clone()),
+            Some(10..12),
+            "the ranges cover the whole region: {styles:?}"
+        );
+        assert_eq!(styles.last().unwrap().1, clean);
+    }
+
+    /// Overlapping captures resolve through a real grammar the way the
+    /// rest of the tree-sitter ecosystem does. The query mirrors the
+    /// ecosystem's broad statement captures: a whole declaration captured
+    /// as one keyword, the identifiers inside it as variables.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_overlapping_captures_resolve_to_the_innermost() {
+        struct Resolver {
+            keyword: HighlightStyle,
+            type_builtin: HighlightStyle,
+            type_plain: HighlightStyle,
+        }
+        impl gpui_base::input::HighlightStyleResolver for Resolver {
+            fn style(&self, name: &str) -> Option<HighlightStyle> {
+                match name {
+                    "keyword.directive" => Some(self.keyword),
+                    "type.builtin" => Some(self.type_builtin),
+                    "type" => Some(self.type_plain),
+                    // Mapped, but with no colour of its own: an inner
+                    // variable must still win over the enclosing keyword.
+                    "variable" => Some(HighlightStyle::default()),
+                    // Names the theme has no style for fall through to
+                    // the enclosing capture.
+                    _ => None,
+                }
+            }
+        }
+
+        // The `type.builtin` pattern comes first in the query but sets
+        // `priority` 101, so it must win the `int` node over the later
+        // `type` pattern.
+        let query = r#"
+            (declaration) @keyword.directive
+            (identifier) @variable
+            ((primitive_type) @type.builtin (#set! "priority" 101))
+            (primitive_type) @type
+        "#;
+        LanguageRegistry::singleton().register(
+            "c-overlap-resolution-test",
+            &GrammarConfig::new(
+                "c-overlap-resolution-test",
+                tree_sitter_c::LANGUAGE.into(),
+                Vec::new(),
+                query,
+                "",
+                "",
+            ),
+        );
+
+        let code = "int width = 10;\n";
+        let rope = Rope::from_str(code);
+        let mut highlighter = SyntaxHighlighter::new("c-overlap-resolution-test");
+        highlighter.update(None, &rope, None);
+
+        let resolver = Resolver {
+            keyword: color_style(gpui::blue()),
+            type_builtin: color_style(gpui::green()),
+            type_plain: color_style(gpui::red()),
+        };
+        let styles = highlighter.styles(&(0..code.len()), &resolver);
+
+        let color_of = |styles: &[(Range<usize>, HighlightStyle)], text: &str| {
+            let start = code.find(text).unwrap();
+            styles
+                .iter()
+                .find(|(range, _)| range.start <= start && range.end >= start + text.len())
+                .and_then(|(_, style)| style.color)
+        };
+
+        // The identifier is mapped to a style with no colour: it wins as
+        // the innermost capture, instead of letting the declaration's
+        // keyword colour bleed over it.
+        assert_eq!(
+            color_of(&styles, "width"),
+            None,
+            "the identifier renders plain: {styles:?}"
+        );
+        // The keyword capture covers the whole declaration, so the parts
+        // no inner capture claims keep the keyword colour.
+        assert_eq!(
+            color_of(&styles, "="),
+            Some(gpui::blue()),
+            "the unclaimed parts keep the keyword colour: {styles:?}"
+        );
+        // `priority` 101 wins the `int` node over the later `type`
+        // pattern, which would otherwise take it as the last pattern.
+        assert_eq!(
+            color_of(&styles, "int"),
+            Some(gpui::green()),
+            "the higher-priority pattern wins the same node: {styles:?}"
         );
     }
     #[test]
