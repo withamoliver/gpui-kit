@@ -1791,6 +1791,50 @@ mod tests {
         }
     }
 
+    /// A C-shaped sample highlights through "cpp": the C++ grammar is a
+    /// superset of the C grammar's node types, but tree-sitter-cpp's own
+    /// query covers only the C++-specific nodes, so the C query must be
+    /// chained under it for comments, strings, numbers and primitive
+    /// types to capture.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_cpp_highlights_c_shaped_constructs() {
+        let cpp = "/* a comment */\nint greet_count = 0;\nchar *s = \"hi\";\n";
+
+        let rope = Rope::from_str(cpp);
+        let mut highlighter = SyntaxHighlighter::new("cpp");
+        highlighter.update(None, &rope, None);
+
+        let highlights = highlighter.match_styles(0..cpp.len());
+        assert!(
+            has_highlight_covering(&highlights, cpp, "/* a comment */", "comment"),
+            "C-style comments should be highlighted through the C++ grammar"
+        );
+        assert!(
+            has_highlight_covering(&highlights, cpp, "\"hi\"", "string"),
+            "C-style string literals should be highlighted through the C++ grammar"
+        );
+        assert!(
+            has_highlight_covering(&highlights, cpp, "0", "number"),
+            "C-style numbers should be highlighted through the C++ grammar"
+        );
+
+        // And through a theme, the sample is styled per token, not as one
+        // unstyled range.
+        let theme = HighlightTheme::default_dark();
+        let styles = highlighter.styles(&(0..cpp.len()), theme.as_ref());
+        let comment = theme.comment.expect("the default theme colours comments");
+        let comment_start = cpp.find("/* a comment */").unwrap();
+        assert!(
+            styles.iter().any(|(range, style)| {
+                range.start <= comment_start
+                    && range.end >= comment_start + "/* a comment */".len()
+                    && style.color == HighlightStyle::from(comment).color
+            }),
+            "the comment is styled with the theme's comment colour: {styles:?}"
+        );
+    }
+
     #[test]
     #[cfg(feature = "tree-sitter-languages")]
     fn test_html_style_injects_css_highlights() {
