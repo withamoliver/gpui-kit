@@ -294,19 +294,31 @@ impl SyntaxColors {
         .map(|s| s.into());
 
         if style.is_some() {
-            style
-        } else {
-            // Fallback `keyword.modifier` to `keyword`
-            if name.contains(".") {
-                if let Some(prefix) = name.split(".").next() {
-                    return self.style(prefix);
-                }
+            return style;
+        }
 
-                None
-            } else {
-                None
+        // Fallback `keyword.modifier` to `keyword`
+        if name.contains(".") {
+            if let Some(prefix) = name.split(".").next() {
+                return self.style(prefix);
             }
         }
+
+        // A name in the highlight vocabulary that the theme leaves unset
+        // is still mapped: it renders plain, and does not fall through
+        // to an enclosing capture's style. Only names outside the
+        // vocabulary do (a typo, or a capture no theme can express) —
+        // the tree-sitter-highlight semantics with the vocabulary as
+        // the configured highlight list. nvim's default groups and
+        // Zed's themes map every standard name, which is why a broad
+        // statement capture (`(some_statement) @keyword.directive`, as
+        // ecosystem queries write them) never bleeds its colour over
+        // the unset names inside the statement there.
+        if HIGHLIGHT_NAMES.contains(&name) {
+            return Some(HighlightStyle::default());
+        }
+
+        None
     }
 
     #[inline]
@@ -697,6 +709,53 @@ mod tests {
         assert!(registry.language("ts").is_none());
         registry.register("ts", &GrammarConfig::plain("custom"));
         assert_eq!(registry.language("ts").unwrap().name, "custom");
+    }
+
+    /// A name in the highlight vocabulary that the theme leaves unset is
+    /// still mapped: it resolves to a plain style instead of absent, so
+    /// the innermost capture wins over an enclosing capture instead of
+    /// falling through to it. Names outside the vocabulary still resolve
+    /// to none and fall through.
+    #[test]
+    fn unset_vocabulary_names_resolve_to_a_plain_style() {
+        let syntax = super::SyntaxColors::default();
+        // Dotless, dotted, and a dotted name whose style comes from the
+        // prefix fallback: all vocabulary names.
+        for name in [
+            "variable",
+            "punctuation.bracket",
+            "function.macro",
+            "keyword.directive",
+        ] {
+            assert_eq!(
+                syntax.style(name),
+                Some(gpui::HighlightStyle::default()),
+                "{name} resolves to a plain style"
+            );
+        }
+        // Outside the vocabulary, alone or by prefix: still absent.
+        for name in ["", "nonsense", "character.special", "markup.raw.block"] {
+            assert_eq!(syntax.style(name), None, "{name} is outside the vocabulary");
+        }
+    }
+
+    /// A field the theme sets keeps its own style, and the dotted
+    /// fallback keeps working through it.
+    #[test]
+    fn a_set_field_still_wins_over_the_plain_default() {
+        let syntax = super::SyntaxColors {
+            keyword: Some(super::ThemeStyle {
+                color: Some(gpui::red()),
+                font_style: None,
+                font_weight: None,
+            }),
+            ..super::SyntaxColors::default()
+        };
+        assert_eq!(
+            syntax.style("keyword").and_then(|style| style.color),
+            Some(gpui::red())
+        );
+        assert_eq!(syntax.style("keyword"), syntax.style("keyword.directive"));
     }
 
     #[test]

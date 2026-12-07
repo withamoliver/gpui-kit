@@ -2677,6 +2677,7 @@ $x = 1;
             (identifier) @variable
             ((primitive_type) @type.builtin (#set! "priority" 101))
             (primitive_type) @type
+            ";" @character.special
         "#;
         LanguageRegistry::singleton().register(
             "c-overlap-resolution-test",
@@ -2733,6 +2734,61 @@ $x = 1;
             "the higher-priority pattern wins the same node: {styles:?}"
         );
     }
+
+    /// A name in the highlight vocabulary that the theme leaves unset
+    /// still resolves (to a plain style), so the innermost capture wins
+    /// over an enclosing broad capture instead of falling through to
+    /// its colour; a name outside the vocabulary still falls through.
+    /// Default Dark leaves `variable` unset — the situation of every
+    /// theme that does not map the standard names wholesale.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_unset_vocabulary_names_render_plain_through_the_resolution() {
+        let code = "int width = 10;\n";
+        let rope = Rope::from_str(code);
+        let mut highlighter = SyntaxHighlighter::new("c-overlap-resolution-test");
+        highlighter.update(None, &rope, None);
+
+        let theme = HighlightTheme::default_dark();
+        assert!(
+            theme.variable.is_none(),
+            "Default Dark leaves variable unset; the test needs such a theme"
+        );
+        let styles = highlighter.styles(&(0..code.len()), theme.as_ref());
+
+        let color_of = |styles: &[(Range<usize>, HighlightStyle)], text: &str| {
+            let start = code.find(text).unwrap();
+            styles
+                .iter()
+                .find(|(range, _)| range.start <= start && range.end >= start + text.len())
+                .and_then(|(_, style)| style.color)
+        };
+
+        // The identifier's `variable` capture is unset in the theme but
+        // in the vocabulary: it wins as the innermost capture and
+        // renders plain, instead of letting the declaration's
+        // `keyword.directive` colour bleed over it.
+        assert_eq!(
+            color_of(&styles, "width"),
+            None,
+            "the identifier renders plain: {styles:?}"
+        );
+        // A capture outside the vocabulary (`character.special` on the
+        // `;`) still falls through to the enclosing capture's colour,
+        // as does a token no inner capture claims (`=`).
+        let keyword_color = theme.style("keyword").and_then(|style| style.color);
+        assert_eq!(
+            color_of(&styles, ";"),
+            keyword_color,
+            "the out-of-vocabulary name falls through: {styles:?}"
+        );
+        assert_eq!(
+            color_of(&styles, "="),
+            keyword_color,
+            "the unclaimed token keeps the enclosing colour: {styles:?}"
+        );
+    }
+
     #[test]
     fn values_dropped_in_the_background_are_freed_on_another_thread() {
         struct ReportsDropThread(std::sync::mpsc::Sender<std::thread::ThreadId>);

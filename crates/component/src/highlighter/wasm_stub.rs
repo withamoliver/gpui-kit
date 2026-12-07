@@ -297,12 +297,17 @@ impl SyntaxColors {
         .map(|s| s.into());
 
         if style.is_some() {
-            style
+            return style;
         } else if name.contains('.') {
             name.split('.').next().and_then(|prefix| self.style(prefix))
         } else {
             None
         }
+
+        // Note: unlike `registry::SyntaxColors::style`, this stub does
+        // not resolve unset vocabulary names to a plain style — the
+        // stub path highlights with syntect, whose themes carry their
+        // own complete name mappings.
     }
 
     pub fn style_for_index(&self, index: usize) -> Option<HighlightStyle> {
