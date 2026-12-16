@@ -553,6 +553,11 @@ pub type LanguageParserFactory =
 /// through the insert path, and not through the hit path either.
 struct TaggedQueries {
     generation: u64,
+    /// The configuration the queries were compiled from: a hit accepts
+    /// the entry only when this is the configuration the caller read,
+    /// so two registration keys that carry different configurations of
+    /// the same name cannot serve each other's queries.
+    config: GrammarConfig,
     queries: Arc<super::highlighter::CompiledQueries>,
 }
 
@@ -626,10 +631,11 @@ impl LanguageRegistry {
 
     /// Whether `name`'s highlight queries are compiled and current: a
     /// build of the language's first highlighter compiles them, and a
-    /// changed registration drops them.  The registry is keyed by the
-    /// configuration's name throughout — two configurations sharing a
-    /// name share identity — so a name names one grammar and one set of
-    /// queries.
+    /// changed registration drops them.  The queries are held under the
+    /// configuration's name, and an entry is served only to the
+    /// configuration it was compiled from, so registration keys that
+    /// share a name with different configurations each compile their
+    /// own.
     #[must_use]
     pub fn has_compiled_queries(&self, name: &str) -> bool {
         let cache = self.compiled_queries.lock().unwrap();
@@ -664,6 +670,7 @@ impl LanguageRegistry {
             let cache = self.compiled_queries.lock().unwrap();
             if let Some(tagged) = cache.get(&config.name)
                 && tagged.generation == self.generation()
+                && tagged.config == *config
             {
                 return Ok(tagged.queries.clone());
             }
@@ -671,11 +678,16 @@ impl LanguageRegistry {
         let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
         {
             let mut cache = self.compiled_queries.lock().unwrap();
-            if self.generation() == generation && !cache.contains_key(&config.name) {
+            if self.generation() == generation
+                && cache
+                    .get(&config.name)
+                    .is_none_or(|tagged| tagged.config != *config)
+            {
                 cache.insert(
                     config.name.clone(),
                     TaggedQueries {
                         generation,
+                        config: config.clone(),
                         queries: compiled.clone(),
                     },
                 );
