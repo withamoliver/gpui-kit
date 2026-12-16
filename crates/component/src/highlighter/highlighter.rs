@@ -623,13 +623,32 @@ impl SyntaxHighlighter {
     ///
     /// The compiled queries come from the
     /// [`LanguageRegistry`](super::registry::LanguageRegistry)'s cache, so
-    /// only the first highlighter of a language pays the compile.
+    /// only the first highlighter of a language pays the compile.  A
+    /// registration that changes the language while this builds makes the
+    /// result stale for the registry the caller will read afterwards, so
+    /// the build starts over while its generation moved under it — a
+    /// registry that keeps changing under every attempt is served the
+    /// last result rather than spinning.
     fn build_for_language(lang: &str) -> Result<Self> {
+        for _ in 0..3 {
+            let built = Self::build_for_language_once(lang)?;
+            if let Some(built) = built {
+                return Ok(built);
+            }
+        }
+        Self::build_for_language_stale(lang)
+    }
+
+    /// One attempt at [`Self::build_for_language`]: `None` when a
+    /// registration changed the language while this compiled, which asks
+    /// for another attempt.
+    fn build_for_language_once(lang: &str) -> Result<Option<Self>> {
         // The generation is read before the configuration, so a
         // registration that runs between the two cannot hand the compile
         // a generation its configuration did not come from.
-        let generation = LanguageRegistry::singleton().generation();
-        let Some(config) = LanguageRegistry::singleton().language(&lang) else {
+        let registry = LanguageRegistry::singleton();
+        let generation = registry.generation();
+        let Some(config) = registry.language(&lang) else {
             return Err(anyhow!(
                 "language {:?} is not registered in `LanguageRegistry`",
                 lang
@@ -639,18 +658,59 @@ impl SyntaxHighlighter {
         // Languages without a parser (neither a statically linked grammar nor a
         // registered parser factory) default to a highlighter that never parses
         // and creates no styles.
-        if !LanguageRegistry::singleton().has_parser(lang) {
-            return Ok(Self::build_inert(config.name));
+        if !registry.has_parser(lang) {
+            return Ok(Some(Self::build_inert(config.name)));
         }
 
-        let (mut parser, grammar) = LanguageRegistry::singleton().parser(lang)?;
+        let (mut parser, grammar) = registry.parser(lang)?;
         parser
             .set_language(&grammar)
             .context("parse set_language")?;
 
-        let compiled =
-            LanguageRegistry::singleton().compiled_queries(generation, &config, &grammar)?;
+        let compiled = registry.compiled_queries(generation, &config, &grammar)?;
+        // A registration that ran while this compiled leaves the result
+        // compiled from a configuration the registry no longer holds:
+        // stale for this caller, worth another attempt.
+        if registry.generation() != generation {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            language: config.name,
+            query: Some(compiled.query.clone()),
+            injections_query: compiled.injections_query.clone(),
 
+            locals_pattern_index: compiled.locals_pattern_index,
+            highlights_pattern_index: compiled.highlights_pattern_index,
+            non_local_variable_patterns: compiled.non_local_variable_patterns.clone(),
+            injection_content_capture_index: compiled.injection_content_capture_index,
+            injection_language_capture_index: compiled.injection_language_capture_index,
+            local_scope_capture_index: compiled.local_scope_capture_index,
+            local_def_capture_index: compiled.local_def_capture_index,
+            local_def_value_capture_index: compiled.local_def_value_capture_index,
+            local_ref_capture_index: compiled.local_ref_capture_index,
+            text: Rope::new(),
+            parser,
+            tree: None,
+            injection_layers: Mutex::default(),
+            deferred_injections: Mutex::default(),
+            deferred_injection_timeout: None,
+        }))
+    }
+
+    /// The last-resort build of [`Self::build_for_language`]: the
+    /// configuration as it stands now, its queries compiled whether or
+    /// not the cache will take them.
+    fn build_for_language_stale(lang: &str) -> Result<Self> {
+        let registry = LanguageRegistry::singleton();
+        let generation = registry.generation();
+        let config = registry
+            .language(&lang)
+            .ok_or_else(|| anyhow!("language {lang:?} is not registered in `LanguageRegistry`"))?;
+        let (mut parser, grammar) = registry.parser(&lang)?;
+        parser
+            .set_language(&grammar)
+            .context("parse set_language")?;
+        let compiled = registry.compiled_queries(generation, &config, &grammar)?;
         Ok(Self {
             language: config.name,
             query: Some(compiled.query.clone()),
