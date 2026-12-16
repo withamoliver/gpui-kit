@@ -546,6 +546,16 @@ impl gpui_base::input::HighlightStyleResolver for HighlightTheme {
 pub type LanguageParserFactory =
     Arc<dyn Fn() -> Result<(tree_sitter::Parser, tree_sitter::Language)> + Send + Sync>;
 
+/// A registry entry of compiled highlight queries, tagged with the
+/// generation of the registry they were compiled under: a hit accepts the
+/// entry only while that generation is still current, so a registration
+/// that changed the configuration cannot be served the old queries — not
+/// through the insert path, and not through the hit path either.
+struct TaggedQueries {
+    generation: u64,
+    queries: Arc<super::highlighter::CompiledQueries>,
+}
+
 /// Registry for code highlighter languages.
 pub struct LanguageRegistry {
     languages: Mutex<HashMap<SharedString, GrammarConfig>>,
@@ -556,7 +566,7 @@ pub struct LanguageRegistry {
     /// highlighter of a language pays the compile (which costs tens of
     /// milliseconds for real grammars, an editor's first render would
     /// otherwise stall on it). Cleared by every registration.
-    compiled_queries: Mutex<HashMap<SharedString, Arc<super::highlighter::CompiledQueries>>>,
+    compiled_queries: Mutex<HashMap<SharedString, TaggedQueries>>,
 }
 
 impl LanguageRegistry {
@@ -577,21 +587,24 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        // An unchanged registration keeps the compiled queries and the
-        // generation: languages are re-registered on every start-up path,
-        // and dropping the cache for a config that did not change would
-        // only recompile it.
+        // The configuration and the generation move together, under the
+        // languages lock, so no reader can see the new configuration with
+        // the old generation (or the reverse): the cache's entries are
+        // tagged with the generation they were compiled under, and a hit
+        // accepts one only while that generation is current.  An unchanged
+        // registration keeps both: languages are re-registered on every
+        // start-up path, and dropping the cache for a config that did not
+        // change would only recompile it.
         let changed = {
             let mut languages = self.languages.lock().unwrap();
             let changed = languages.get(lang).is_none_or(|old| *old != *config);
-            languages.insert(lang.to_string().into(), config.clone());
+            if changed {
+                languages.insert(lang.to_string().into(), config.clone());
+                self.generation.fetch_add(1, Ordering::Relaxed);
+            }
             changed
         };
         if changed {
-            // The generation moves before the cache it invalidates is
-            // cleared, so a compile that sampled the old generation can
-            // never pass its insert check after the clear.
-            self.generation.fetch_add(1, Ordering::Relaxed);
             self.compiled_queries.lock().unwrap().clear();
         }
     }
@@ -599,39 +612,52 @@ impl LanguageRegistry {
     /// Registers a parser factory for a dynamically loaded language.
     ///
     /// The factory takes precedence over the language's statically linked grammar
-    /// whenever a buffer in that language is parsed.
+    /// whenever a buffer in that language is parsed.  The factory and the
+    /// generation move together for the same reason the configuration
+    /// and the generation do in [`Self::register`].
     pub fn register_parser_factory(&self, lang: &str, factory: LanguageParserFactory) {
-        self.parser_factories
-            .lock()
-            .unwrap()
-            .insert(lang.to_string().into(), factory);
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut factories = self.parser_factories.lock().unwrap();
+            factories.insert(lang.to_string().into(), factory);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
         self.compiled_queries.lock().unwrap().clear();
     }
 
     /// The compiled highlight queries for `config`'s language, compiling and
     /// caching them on first use.  `generation` is the generation the
-    /// caller read the config under: the insert below happens only when
-    /// the generation is still that one, so a registration that ran
-    /// between the read and here — which cleared the cache for a config
-    /// this result was not compiled from — cannot be handed a stale
-    /// entry.  The cache is otherwise trusted as-is: every mutation of a
-    /// language or parser factory clears it, so what it holds is always
-    /// compiled from the current configuration.
+    /// caller read the config under.
+    ///
+    /// A hit is served only while the entry's generation is the current
+    /// one, and an insert happens only when the generation is still the
+    /// one the caller sampled, so a registration that ran anywhere
+    /// between the sample and here cannot be served — or store — queries
+    /// compiled from a configuration the registry no longer holds.
     pub(crate) fn compiled_queries(
         &self,
         generation: u64,
         config: &GrammarConfig,
         grammar: &tree_sitter::Language,
     ) -> Result<Arc<super::highlighter::CompiledQueries>> {
-        if let Some(compiled) = self.compiled_queries.lock().unwrap().get(&config.name) {
-            return Ok(compiled.clone());
+        {
+            let cache = self.compiled_queries.lock().unwrap();
+            if let Some(tagged) = cache.get(&config.name)
+                && tagged.generation == self.generation()
+            {
+                return Ok(tagged.queries.clone());
+            }
         }
         let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
         {
             let mut cache = self.compiled_queries.lock().unwrap();
             if self.generation() == generation && !cache.contains_key(&config.name) {
-                cache.insert(config.name.clone(), compiled.clone());
+                cache.insert(
+                    config.name.clone(),
+                    TaggedQueries {
+                        generation,
+                        queries: compiled.clone(),
+                    },
+                );
             }
         }
         Ok(compiled)
