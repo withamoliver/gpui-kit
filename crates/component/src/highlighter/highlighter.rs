@@ -625,6 +625,10 @@ impl SyntaxHighlighter {
     /// [`LanguageRegistry`](super::registry::LanguageRegistry)'s cache, so
     /// only the first highlighter of a language pays the compile.
     fn build_for_language(lang: &str) -> Result<Self> {
+        // The generation is read before the configuration, so a
+        // registration that runs between the two cannot hand the compile
+        // a generation its configuration did not come from.
+        let generation = LanguageRegistry::singleton().generation();
         let Some(config) = LanguageRegistry::singleton().language(&lang) else {
             return Err(anyhow!(
                 "language {:?} is not registered in `LanguageRegistry`",
@@ -644,7 +648,8 @@ impl SyntaxHighlighter {
             .set_language(&grammar)
             .context("parse set_language")?;
 
-        let compiled = LanguageRegistry::singleton().compiled_queries(&config, &grammar)?;
+        let compiled =
+            LanguageRegistry::singleton().compiled_queries(generation, &config, &grammar)?;
 
         Ok(Self {
             language: config.name,
