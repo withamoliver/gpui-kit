@@ -560,12 +560,12 @@ struct TaggedQueries {
 pub struct LanguageRegistry {
     languages: Mutex<HashMap<SharedString, GrammarConfig>>,
     parser_factories: Mutex<HashMap<SharedString, LanguageParserFactory>>,
-    /// Bumped by every registration; see [`Self::generation`].
+    /// Bumped by every changed registration; see [`Self::generation`].
     generation: AtomicU64,
     /// Compiled highlight queries by language name, so only the first
     /// highlighter of a language pays the compile (which costs tens of
     /// milliseconds for real grammars, an editor's first render would
-    /// otherwise stall on it). Cleared by every registration.
+    /// otherwise stall on it). Cleared by every changed registration.
     compiled_queries: Mutex<HashMap<SharedString, TaggedQueries>>,
 }
 
@@ -624,6 +624,27 @@ impl LanguageRegistry {
         self.compiled_queries.lock().unwrap().clear();
     }
 
+    /// Whether `name`'s highlight queries are compiled and current: a
+    /// build of the language's first highlighter compiles them, and a
+    /// changed registration drops them.  The registry is keyed by the
+    /// configuration's name throughout — two configurations sharing a
+    /// name share identity — so a name names one grammar and one set of
+    /// queries.
+    #[must_use]
+    pub fn has_compiled_queries(&self, name: &str) -> bool {
+        let cache = self.compiled_queries.lock().unwrap();
+        let generation = self.generation();
+        cache
+            .get(name)
+            .is_some_and(|tagged| tagged.generation == generation)
+    }
+
+    /// Drops every compiled highlight query, so the next highlighter of
+    /// each language compiles its queries again.
+    pub fn clear_compiled_queries(&self) {
+        self.compiled_queries.lock().unwrap().clear();
+    }
+
     /// The compiled highlight queries for `config`'s language, compiling and
     /// caching them on first use.  `generation` is the generation the
     /// caller read the config under.
@@ -663,9 +684,10 @@ impl LanguageRegistry {
         Ok(compiled)
     }
 
-    /// A counter that changes whenever a language or parser factory is
-    /// registered, so caches of highlighted output can tell when a language
-    /// they could not resolve before may now resolve.
+    /// A counter that changes whenever a language or parser factory
+    /// registration changes what the registry holds, so caches of
+    /// highlighted output can tell when a language they could not resolve
+    /// before may now resolve.  An unchanged registration leaves it be.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
@@ -1012,6 +1034,28 @@ mod query_cache_tests {
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "the second caller gets the cached compilation"
+        );
+    }
+
+    /// The introspection the cache's users see: whether a language's
+    /// queries are compiled and current, and dropping them.
+    #[test]
+    fn compiled_queries_are_visible_and_droppable() {
+        let registry = registry();
+        registry.register("c-query-cache-test", &config());
+        assert!(
+            !registry.has_compiled_queries("c-query-cache-test"),
+            "nothing is compiled before the first highlighter"
+        );
+        let _ = compiled(&registry);
+        assert!(
+            registry.has_compiled_queries("c-query-cache-test"),
+            "the first highlighter's build compiled them"
+        );
+        registry.clear_compiled_queries();
+        assert!(
+            !registry.has_compiled_queries("c-query-cache-test"),
+            "the clear dropped them"
         );
     }
 
