@@ -623,9 +623,33 @@ impl SyntaxHighlighter {
     ///
     /// The compiled queries come from the
     /// [`LanguageRegistry`](super::registry::LanguageRegistry)'s cache, so
-    /// only the first highlighter of a language pays the compile.
+    /// only the first highlighter of a language pays the compile.  A
+    /// registration that changes the language while this builds makes the
+    /// result stale for the registry the caller will read afterwards, so
+    /// the build starts over while its generation moved under it — at
+    /// most twice, then the newest result is served rather than spinning.
     fn build_for_language(lang: &str) -> Result<Self> {
-        let Some(config) = LanguageRegistry::singleton().language(&lang) else {
+        let registry = LanguageRegistry::singleton();
+        for attempt in 0..3 {
+            // The generation is sampled before the configuration is
+            // read; a registration between the two leaves the pairing
+            // the post-build check below rejects, so the build starts
+            // over rather than caching a mismatched pair.
+            let generation = registry.generation();
+            let built = Self::build_for_current(generation, lang, registry)?;
+            if registry.generation() == generation || attempt == 2 {
+                return Ok(built);
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    /// One build of [`Self::build_for_language`]: the configuration as
+    /// the registry holds it at `generation`, its queries compiled and
+    /// cached (or served from the cache) whatever the caller does with
+    /// the result.
+    fn build_for_current(generation: u64, lang: &str, registry: &LanguageRegistry) -> Result<Self> {
+        let Some(config) = registry.language(&lang) else {
             return Err(anyhow!(
                 "language {:?} is not registered in `LanguageRegistry`",
                 lang
@@ -635,17 +659,16 @@ impl SyntaxHighlighter {
         // Languages without a parser (neither a statically linked grammar nor a
         // registered parser factory) default to a highlighter that never parses
         // and creates no styles.
-        if !LanguageRegistry::singleton().has_parser(lang) {
+        if !registry.has_parser(lang) {
             return Ok(Self::build_inert(config.name));
         }
 
-        let (mut parser, grammar) = LanguageRegistry::singleton().parser(lang)?;
+        let (mut parser, grammar) = registry.parser(lang)?;
         parser
             .set_language(&grammar)
             .context("parse set_language")?;
 
-        let compiled = LanguageRegistry::singleton().compiled_queries(&config, &grammar)?;
-
+        let compiled = registry.compiled_queries(generation, &config, &grammar)?;
         Ok(Self {
             language: config.name,
             query: Some(compiled.query.clone()),
