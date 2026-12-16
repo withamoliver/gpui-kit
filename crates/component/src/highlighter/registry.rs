@@ -592,14 +592,19 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        // The configuration and the generation move together, under the
-        // languages lock, so no reader can see the new configuration with
-        // the old generation (or the reverse): the cache's entries are
-        // tagged with the generation they were compiled under, and a hit
-        // accepts one only while that generation is current.  An unchanged
-        // registration keeps both: languages are re-registered on every
-        // start-up path, and dropping the cache for a config that did not
-        // change would only recompile it.
+        // The insert and the generation bump happen under one hold of
+        // the languages lock, and the bump precedes the cache clear —
+        // but a reader samples the generation outside that lock, so it
+        // can still pair an old generation with the new configuration.
+        // The protocol that makes this safe is the builders': sample
+        // the generation first, read the configuration, and reject the
+        // result if the generation moved; the entries are tagged with
+        // the generation they were compiled under, and a hit accepts
+        // one only while that generation is current.  An unchanged
+        // registration keeps both the cache and the generation:
+        // languages are re-registered on every start-up path, and
+        // dropping the cache for a config that did not change would
+        // only recompile it.
         let changed = {
             let mut languages = self.languages.lock().unwrap();
             let changed = languages.get(lang).is_none_or(|old| *old != *config);
@@ -1092,6 +1097,72 @@ mod query_cache_tests {
         assert!(
             !std::sync::Arc::ptr_eq(&before, &compiled(&registry)),
             "a changed registration compiles its queries again"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "tree-sitter-languages"))]
+mod shared_name_tests {
+    use super::*;
+    use crate::highlighter::SyntaxHighlighter;
+    use gpui_base::input::HighlightStyleResolver;
+
+    /// A resolver that colours `type` captures and nothing else, so the
+    /// two queries below are told apart by what they style.
+    struct TypesOnly(HighlightStyle);
+
+    impl HighlightStyleResolver for TypesOnly {
+        fn style(&self, name: &str) -> Option<HighlightStyle> {
+            (name == "type").then(|| self.0)
+        }
+    }
+
+    /// Two registration keys may carry configurations that share a name
+    /// with different highlight queries: each key's highlighters are
+    /// served its own configuration's queries, not whichever compiled
+    /// first.  The first key's query captures the primitive type (the
+    /// `int` is coloured); the second's captures identifiers only (it is
+    /// not).  The registration keys are this test's alone, so the
+    /// process-wide registry it must build through is safe to touch.
+    #[test]
+    fn registration_keys_sharing_a_name_keep_their_own_queries() {
+        let registry = LanguageRegistry::singleton();
+        let first = GrammarConfig::new(
+            "c-shared-name",
+            tree_sitter_c::LANGUAGE.into(),
+            Vec::new(),
+            "(primitive_type) @type\n",
+            "",
+            "",
+        );
+        let mut second = first.clone();
+        second.highlights = "(identifier) @variable\n".into();
+        registry.register("c-shared-name-first", &first);
+        registry.register("c-shared-name-second", &second);
+
+        let code = "int width = 10;\n";
+        let resolver = TypesOnly(HighlightStyle {
+            color: Some(gpui::Hsla {
+                h: 0.1,
+                s: 0.5,
+                l: 0.5,
+                a: 1.,
+            }),
+            ..Default::default()
+        });
+        let coloured = |key: &str| {
+            let mut highlighter = SyntaxHighlighter::new(key);
+            highlighter.update(None, &ropey::Rope::from_str(code), None);
+            let styles = highlighter.styles(&(0..code.len()), &resolver);
+            styles.iter().any(|(_, style)| style.color.is_some())
+        };
+        assert!(
+            coloured("c-shared-name-first"),
+            "the first key's query styles the primitive type"
+        );
+        assert!(
+            !coloured("c-shared-name-second"),
+            "the second key's query styles nothing the resolver colours"
         );
     }
 }

@@ -631,9 +631,10 @@ impl SyntaxHighlighter {
     fn build_for_language(lang: &str) -> Result<Self> {
         let registry = LanguageRegistry::singleton();
         for attempt in 0..3 {
-            // The generation is read before the configuration, so a
-            // registration that runs between the two cannot hand the
-            // compile a generation its configuration did not come from.
+            // The generation is sampled before the configuration is
+            // read; a registration between the two leaves the pairing
+            // the post-build check below rejects, so the build starts
+            // over rather than caching a mismatched pair.
             let generation = registry.generation();
             let built = Self::build_for_current(generation, lang, registry)?;
             if registry.generation() == generation || attempt == 2 {
