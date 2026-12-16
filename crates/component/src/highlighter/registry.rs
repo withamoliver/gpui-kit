@@ -552,12 +552,18 @@ pub struct LanguageRegistry {
     parser_factories: Mutex<HashMap<SharedString, LanguageParserFactory>>,
     /// Bumped by every registration; see [`Self::generation`].
     generation: AtomicU64,
+    /// Compiled highlight queries by language name, so only the first
+    /// highlighter of a language pays the compile (which costs tens of
+    /// milliseconds for real grammars, an editor's first render would
+    /// otherwise stall on it). Cleared by every registration.
+    compiled_queries: Mutex<HashMap<SharedString, Arc<super::highlighter::CompiledQueries>>>,
 }
 
 impl LanguageRegistry {
     /// Returns the singleton instance of the `LanguageRegistry` with default languages and themes.
     pub fn singleton() -> &'static LazyLock<LanguageRegistry> {
         static INSTANCE: LazyLock<LanguageRegistry> = LazyLock::new(|| LanguageRegistry {
+            compiled_queries: Mutex::new(HashMap::new()),
             languages: Mutex::new(
                 languages::Language::all()
                     .map(|language| (language.name().into(), language.config()))
@@ -575,6 +581,7 @@ impl LanguageRegistry {
             .lock()
             .unwrap()
             .insert(lang.to_string().into(), config.clone());
+        self.compiled_queries.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -587,7 +594,28 @@ impl LanguageRegistry {
             .lock()
             .unwrap()
             .insert(lang.to_string().into(), factory);
+        self.compiled_queries.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The compiled highlight queries for `config`'s language, compiling and
+    /// caching them on first use. The cache is shared by every highlighter
+    /// of the language; registering a language or a parser factory clears
+    /// it.
+    pub(crate) fn compiled_queries(
+        &self,
+        config: &GrammarConfig,
+        grammar: &tree_sitter::Language,
+    ) -> Result<Arc<super::highlighter::CompiledQueries>> {
+        if let Some(compiled) = self.compiled_queries.lock().unwrap().get(&config.name) {
+            return Ok(compiled.clone());
+        }
+        let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
+        self.compiled_queries
+            .lock()
+            .unwrap()
+            .insert(config.name.clone(), compiled.clone());
+        Ok(compiled)
     }
 
     /// A counter that changes whenever a language or parser factory is
@@ -680,6 +708,7 @@ mod tests {
             languages: std::sync::Mutex::new(std::collections::HashMap::new()),
             parser_factories: std::sync::Mutex::new(std::collections::HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
+            compiled_queries: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         registry.register("json", &GrammarConfig::plain("canonical"));
         assert_eq!(registry.language("jsonc").unwrap().name, "canonical");
@@ -704,6 +733,7 @@ mod tests {
             languages: std::sync::Mutex::new(std::collections::HashMap::new()),
             parser_factories: std::sync::Mutex::new(std::collections::HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
+            compiled_queries: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         registry.register("typescript", &GrammarConfig::plain("typescript"));
         assert!(registry.language("ts").is_none());
@@ -886,5 +916,64 @@ mod tests {
 
         assert!(called.load(Ordering::Relaxed));
         assert_eq!(highlighter.language().as_ref(), "__dynamic_factory_only__");
+    }
+}
+
+#[cfg(test)]
+mod query_cache_tests {
+    use super::*;
+
+    /// A configuration with a real grammar, whose query compile is the
+    /// cost the cache exists to pay once.
+    fn config() -> GrammarConfig {
+        GrammarConfig::new(
+            "c-query-cache-test",
+            tree_sitter_c::LANGUAGE.into(),
+            Vec::new(),
+            "(primitive_type) @type\n(identifier) @variable\n",
+            "",
+            "",
+        )
+    }
+
+    fn registry() -> &'static LanguageRegistry {
+        LanguageRegistry::singleton()
+    }
+
+    fn compiled() -> Arc<super::super::highlighter::CompiledQueries> {
+        let registry = registry();
+        let config = config();
+        registry
+            .compiled_queries(&config, &tree_sitter_c::LANGUAGE.into())
+            .expect("the queries compile")
+    }
+
+    /// The cache hands every caller the same compiled queries, so only the
+    /// first highlighter of a language pays the compile.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn compiled_queries_are_compiled_once_per_language() {
+        registry().register("c-query-cache-test", &config());
+        let first = compiled();
+        let second = compiled();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second caller gets the cached compilation"
+        );
+    }
+
+    /// Registering a language again drops its compiled queries, so a
+    /// changed configuration cannot keep serving the old ones.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn registration_clears_the_compiled_query_cache() {
+        registry().register("c-query-cache-test", &config());
+        let before = compiled();
+        registry().register("c-query-cache-test", &config());
+        let after = compiled();
+        assert!(
+            !std::sync::Arc::ptr_eq(&before, &after),
+            "a re-registered language compiles its queries again"
+        );
     }
 }

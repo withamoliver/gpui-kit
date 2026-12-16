@@ -160,7 +160,9 @@ mod tests {
     /// window, as the wrap-width tests do): the platform's monospace
     /// default is installed, and a family that cannot exist falls back like
     /// the missing family does.
-    #[cfg(target_os = "macos")]
+    /// Not under GPUI Fast: the test hands the gpui-pre Apple text system
+    /// to a `TestAppContext` that is gpui-fast's under that feature.
+    #[cfg(all(target_os = "macos", not(feature = "gpui-fast")))]
     #[test]
     fn real_families_answer_through_their_resolutions() {
         let cx = TestAppContext::build_with_text_system(
