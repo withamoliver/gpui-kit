@@ -577,11 +577,18 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        self.languages
-            .lock()
-            .unwrap()
-            .insert(lang.to_string().into(), config.clone());
-        self.compiled_queries.lock().unwrap().clear();
+        // An unchanged registration keeps the compiled queries: languages
+        // are re-registered on every start-up path, and dropping the
+        // cache for a config that did not change would only recompile it.
+        let unchanged = {
+            let mut languages = self.languages.lock().unwrap();
+            let unchanged = languages.get(lang).is_some_and(|old| *old == *config);
+            languages.insert(lang.to_string().into(), config.clone());
+            unchanged
+        };
+        if !unchanged {
+            self.compiled_queries.lock().unwrap().clear();
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -600,21 +607,29 @@ impl LanguageRegistry {
 
     /// The compiled highlight queries for `config`'s language, compiling and
     /// caching them on first use. The cache is shared by every highlighter
-    /// of the language; registering a language or a parser factory clears
-    /// it.
+    /// of the language; registering a changed language or a parser factory
+    /// clears it.
     pub(crate) fn compiled_queries(
         &self,
         config: &GrammarConfig,
         grammar: &tree_sitter::Language,
     ) -> Result<Arc<super::highlighter::CompiledQueries>> {
+        let generation = self.generation();
         if let Some(compiled) = self.compiled_queries.lock().unwrap().get(&config.name) {
             return Ok(compiled.clone());
         }
         let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
-        self.compiled_queries
-            .lock()
-            .unwrap()
-            .insert(config.name.clone(), compiled.clone());
+        {
+            let mut cache = self.compiled_queries.lock().unwrap();
+            // A registration may have run while this compiled: the cache it
+            // cleared must not be handed a result compiled from a config it
+            // no longer holds, so the insert happens only when the
+            // generation is still the one this started from, and only when
+            // no other thread's compile landed first.
+            if self.generation() == generation && !cache.contains_key(&config.name) {
+                cache.insert(config.name.clone(), compiled.clone());
+            }
+        }
         Ok(compiled)
     }
 
@@ -919,9 +934,21 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tree-sitter-languages"))]
 mod query_cache_tests {
     use super::*;
+
+    /// A registry of the test's own: the compiled-query cache is part of
+    /// the registry, so a local one keeps the test off the global
+    /// singleton's cache (which parallel tests clear by registering).
+    fn registry() -> LanguageRegistry {
+        LanguageRegistry {
+            languages: std::sync::Mutex::new(std::collections::HashMap::new()),
+            parser_factories: std::sync::Mutex::new(std::collections::HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            compiled_queries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
 
     /// A configuration with a real grammar, whose query compile is the
     /// cost the cache exists to pay once.
@@ -936,12 +963,7 @@ mod query_cache_tests {
         )
     }
 
-    fn registry() -> &'static LanguageRegistry {
-        LanguageRegistry::singleton()
-    }
-
-    fn compiled() -> Arc<super::super::highlighter::CompiledQueries> {
-        let registry = registry();
+    fn compiled(registry: &LanguageRegistry) -> Arc<super::super::highlighter::CompiledQueries> {
         let config = config();
         registry
             .compiled_queries(&config, &tree_sitter_c::LANGUAGE.into())
@@ -951,29 +973,38 @@ mod query_cache_tests {
     /// The cache hands every caller the same compiled queries, so only the
     /// first highlighter of a language pays the compile.
     #[test]
-    #[cfg(feature = "tree-sitter-languages")]
     fn compiled_queries_are_compiled_once_per_language() {
-        registry().register("c-query-cache-test", &config());
-        let first = compiled();
-        let second = compiled();
+        let registry = registry();
+        registry.register("c-query-cache-test", &config());
+        let first = compiled(&registry);
+        let second = compiled(&registry);
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "the second caller gets the cached compilation"
         );
     }
 
-    /// Registering a language again drops its compiled queries, so a
-    /// changed configuration cannot keep serving the old ones.
+    /// Registering a language again with a changed configuration drops
+    /// its compiled queries, so the new configuration cannot be served
+    /// the old ones; registering the same configuration again keeps them.
     #[test]
-    #[cfg(feature = "tree-sitter-languages")]
-    fn registration_clears_the_compiled_query_cache() {
-        registry().register("c-query-cache-test", &config());
-        let before = compiled();
-        registry().register("c-query-cache-test", &config());
-        let after = compiled();
+    fn a_changed_registration_clears_the_compiled_query_cache() {
+        let registry = registry();
+        registry.register("c-query-cache-test", &config());
+        let before = compiled(&registry);
+        // The same configuration again: kept.
+        registry.register("c-query-cache-test", &config());
         assert!(
-            !std::sync::Arc::ptr_eq(&before, &after),
-            "a re-registered language compiles its queries again"
+            std::sync::Arc::ptr_eq(&before, &compiled(&registry)),
+            "an unchanged registration keeps the compiled queries"
+        );
+        // A different highlight query under the same name: recompiled.
+        let mut changed = config();
+        changed.highlights = "(primitive_type) @type\n".into();
+        registry.register("c-query-cache-test", &changed);
+        assert!(
+            !std::sync::Arc::ptr_eq(&before, &compiled(&registry)),
+            "a changed registration compiles its queries again"
         );
     }
 }
