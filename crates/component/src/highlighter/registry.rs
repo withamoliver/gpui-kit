@@ -577,19 +577,23 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        // An unchanged registration keeps the compiled queries: languages
-        // are re-registered on every start-up path, and dropping the
-        // cache for a config that did not change would only recompile it.
-        let unchanged = {
+        // An unchanged registration keeps the compiled queries and the
+        // generation: languages are re-registered on every start-up path,
+        // and dropping the cache for a config that did not change would
+        // only recompile it.
+        let changed = {
             let mut languages = self.languages.lock().unwrap();
-            let unchanged = languages.get(lang).is_some_and(|old| *old == *config);
+            let changed = languages.get(lang).is_none_or(|old| *old != *config);
             languages.insert(lang.to_string().into(), config.clone());
-            unchanged
+            changed
         };
-        if !unchanged {
+        if changed {
+            // The generation moves before the cache it invalidates is
+            // cleared, so a compile that sampled the old generation can
+            // never pass its insert check after the clear.
+            self.generation.fetch_add(1, Ordering::Relaxed);
             self.compiled_queries.lock().unwrap().clear();
         }
-        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Registers a parser factory for a dynamically loaded language.
@@ -601,31 +605,31 @@ impl LanguageRegistry {
             .lock()
             .unwrap()
             .insert(lang.to_string().into(), factory);
-        self.compiled_queries.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.compiled_queries.lock().unwrap().clear();
     }
 
     /// The compiled highlight queries for `config`'s language, compiling and
-    /// caching them on first use. The cache is shared by every highlighter
-    /// of the language; registering a changed language or a parser factory
-    /// clears it.
+    /// caching them on first use.  `generation` is the generation the
+    /// caller read the config under: the insert below happens only when
+    /// the generation is still that one, so a registration that ran
+    /// between the read and here — which cleared the cache for a config
+    /// this result was not compiled from — cannot be handed a stale
+    /// entry.  The cache is otherwise trusted as-is: every mutation of a
+    /// language or parser factory clears it, so what it holds is always
+    /// compiled from the current configuration.
     pub(crate) fn compiled_queries(
         &self,
+        generation: u64,
         config: &GrammarConfig,
         grammar: &tree_sitter::Language,
     ) -> Result<Arc<super::highlighter::CompiledQueries>> {
-        let generation = self.generation();
         if let Some(compiled) = self.compiled_queries.lock().unwrap().get(&config.name) {
             return Ok(compiled.clone());
         }
         let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
         {
             let mut cache = self.compiled_queries.lock().unwrap();
-            // A registration may have run while this compiled: the cache it
-            // cleared must not be handed a result compiled from a config it
-            // no longer holds, so the insert happens only when the
-            // generation is still the one this started from, and only when
-            // no other thread's compile landed first.
             if self.generation() == generation && !cache.contains_key(&config.name) {
                 cache.insert(config.name.clone(), compiled.clone());
             }
@@ -965,8 +969,9 @@ mod query_cache_tests {
 
     fn compiled(registry: &LanguageRegistry) -> Arc<super::super::highlighter::CompiledQueries> {
         let config = config();
+        let generation = registry.generation();
         registry
-            .compiled_queries(&config, &tree_sitter_c::LANGUAGE.into())
+            .compiled_queries(generation, &config, &tree_sitter_c::LANGUAGE.into())
             .expect("the queries compile")
     }
 
