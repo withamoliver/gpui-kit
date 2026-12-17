@@ -625,9 +625,12 @@ impl SyntaxHighlighter {
     /// [`LanguageRegistry`](super::registry::LanguageRegistry)'s cache, so
     /// only the first highlighter of a language pays the compile.  A
     /// registration that changes the language while this builds makes the
-    /// result stale for the registry the caller will read afterwards, so
-    /// the build starts over while its generation moved under it — at
-    /// most twice, then the newest result is served rather than spinning.
+    /// result stale for the registry the caller will read afterwards, and
+    /// can even make the compile itself fail (the old configuration's
+    /// queries need not fit the new grammar), so the build starts over —
+    /// error or not — while its generation moved under it.  Three
+    /// attempts: a registry that keeps changing under all of them is
+    /// served the last result rather than spun against.
     fn build_for_language(lang: &str) -> Result<Self> {
         let registry = LanguageRegistry::singleton();
         for attempt in 0..3 {
@@ -636,7 +639,20 @@ impl SyntaxHighlighter {
             // the post-build check below rejects, so the build starts
             // over rather than caching a mismatched pair.
             let generation = registry.generation();
-            let built = Self::build_for_current(generation, lang, registry)?;
+            let built = match Self::build_for_current(generation, lang, registry) {
+                Ok(built) => built,
+                // An error against a stable generation is the
+                // configuration's own (queries the grammar rejects, a
+                // language not registered); one that arrived while the
+                // generation moved may be the mismatch alone, worth
+                // another attempt before it is reported.
+                Err(error) => {
+                    if registry.generation() == generation || attempt == 2 {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
             if registry.generation() == generation || attempt == 2 {
                 return Ok(built);
             }
