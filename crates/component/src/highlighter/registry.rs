@@ -555,8 +555,8 @@ struct TaggedQueries {
     generation: u64,
     /// The configuration the queries were compiled from: a hit accepts
     /// the entry only when this is the configuration the caller read,
-    /// so two registration keys that carry different configurations of
-    /// the same name cannot serve each other's queries.
+    /// so registration keys that carry different configurations of the
+    /// same name cannot serve each other's queries.
     config: GrammarConfig,
     queries: Arc<super::highlighter::CompiledQueries>,
 }
@@ -571,7 +571,7 @@ pub struct LanguageRegistry {
     /// highlighter of a language pays the compile (which costs tens of
     /// milliseconds for real grammars, an editor's first render would
     /// otherwise stall on it). Cleared by every changed registration.
-    compiled_queries: Mutex<HashMap<SharedString, TaggedQueries>>,
+    compiled_queries: Mutex<HashMap<SharedString, Vec<TaggedQueries>>>,
 }
 
 impl LanguageRegistry {
@@ -641,18 +641,28 @@ impl LanguageRegistry {
     /// configuration it was compiled from, so registration keys that
     /// share a name with different configurations each compile their
     /// own.
+
+    /// Whether `name`'s highlight queries are compiled and current: a
+    /// build of the language's first highlighter compiles them, and a
+    /// changed registration drops them.  The queries are held under the
+    /// configuration's name, and an entry is served only to the
+    /// configuration it was compiled from, so registration keys that
+    /// share a name with different configurations each keep their own.
     #[must_use]
     pub fn has_compiled_queries(&self, name: &str) -> bool {
         let cache = self.compiled_queries.lock().unwrap();
         let generation = self.generation();
         cache
             .get(name)
-            .is_some_and(|tagged| tagged.generation == generation)
+            .is_some_and(|entries| entries.iter().any(|tagged| tagged.generation == generation))
     }
 
     /// Drops every compiled highlight query, so the next highlighter of
-    /// each language compiles its queries again.
+    /// each language compiles its queries again.  The generation moves
+    /// with the drop, so a build already in flight cannot insert its
+    /// result after the clear.
     pub fn clear_compiled_queries(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.compiled_queries.lock().unwrap().clear();
     }
 
@@ -661,10 +671,13 @@ impl LanguageRegistry {
     /// caller read the config under.
     ///
     /// A hit is served only while the entry's generation is the current
-    /// one, and an insert happens only when the generation is still the
-    /// one the caller sampled, so a registration that ran anywhere
+    /// one and the entry was compiled from the caller's configuration,
+    /// and an insert happens only when the generation is still the one
+    /// the caller sampled, so a registration or a clear that ran anywhere
     /// between the sample and here cannot be served — or store — queries
-    /// compiled from a configuration the registry no longer holds.
+    /// compiled from a configuration the registry no longer holds.  The
+    /// entries under one name are few (one per configuration sharing
+    /// it), so the scan is short.
     pub(crate) fn compiled_queries(
         &self,
         generation: u64,
@@ -673,9 +686,10 @@ impl LanguageRegistry {
     ) -> Result<Arc<super::highlighter::CompiledQueries>> {
         {
             let cache = self.compiled_queries.lock().unwrap();
-            if let Some(tagged) = cache.get(&config.name)
-                && tagged.generation == self.generation()
-                && tagged.config == *config
+            if let Some(entries) = cache.get(&config.name)
+                && let Some(tagged) = entries.iter().find(|tagged| {
+                    tagged.generation == self.generation() && tagged.config == *config
+                })
             {
                 return Ok(tagged.queries.clone());
             }
@@ -683,19 +697,19 @@ impl LanguageRegistry {
         let compiled = Arc::new(super::highlighter::compile_queries(config, grammar)?);
         {
             let mut cache = self.compiled_queries.lock().unwrap();
-            if self.generation() == generation
-                && cache
-                    .get(&config.name)
-                    .is_none_or(|tagged| tagged.config != *config)
-            {
-                cache.insert(
-                    config.name.clone(),
-                    TaggedQueries {
+            if self.generation() == generation {
+                let entries = cache.entry(config.name.clone()).or_default();
+                // One entry per configuration: a rebuild of the same
+                // configuration replaces its own, and two configurations
+                // sharing the name keep theirs.
+                match entries.iter_mut().find(|tagged| tagged.config == *config) {
+                    Some(tagged) => tagged.queries = compiled.clone(),
+                    None => entries.push(TaggedQueries {
                         generation,
                         config: config.clone(),
                         queries: compiled.clone(),
-                    },
-                );
+                    }),
+                }
             }
         }
         Ok(compiled)
@@ -1164,5 +1178,50 @@ mod shared_name_tests {
             !coloured("c-shared-name-second"),
             "the second key's query styles nothing the resolver colours"
         );
+    }
+
+    /// The two keys keep their entries: building the first again after
+    /// the second reuses the first's compiled queries instead of
+    /// compiling a third time.  Proven on a local registry, where the
+    /// compiled handles are reachable.
+    #[test]
+    fn registration_keys_sharing_a_name_reuse_their_own_entries() {
+        let registry = local_registry();
+        let first = GrammarConfig::new(
+            "c-shared-name",
+            tree_sitter_c::LANGUAGE.into(),
+            Vec::new(),
+            "(primitive_type) @type\n",
+            "",
+            "",
+        );
+        let mut second = first.clone();
+        second.highlights = "(identifier) @variable\n".into();
+        registry.register("c-shared-name-first", &first);
+        registry.register("c-shared-name-second", &second);
+        let grammar = tree_sitter_c::LANGUAGE.into();
+
+        let compile = |config: &GrammarConfig| {
+            let generation = registry.generation();
+            registry
+                .compiled_queries(generation, config, &grammar)
+                .expect("the queries compile")
+        };
+        let first_again = compile(&first);
+        let _second = compile(&second);
+        let first_returned = compile(&first);
+        assert!(
+            std::sync::Arc::ptr_eq(&first_again, &first_returned),
+            "building the first key again reused its own entry"
+        );
+    }
+
+    fn local_registry() -> LanguageRegistry {
+        LanguageRegistry {
+            languages: std::sync::Mutex::new(std::collections::HashMap::new()),
+            parser_factories: std::sync::Mutex::new(std::collections::HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            compiled_queries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 }
