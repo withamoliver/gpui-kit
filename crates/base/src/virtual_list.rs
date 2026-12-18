@@ -1006,7 +1006,6 @@ mod tests {
         scroll_handle.scroll_to_bottom();
         let (view, cx) = cx.add_window_view({
             let visible_ranges = visible_ranges.clone();
-            let scroll_handle = scroll_handle.clone();
             move |_, _| VirtualListHarness {
                 axis: Axis::Vertical,
                 item_sizes: Rc::new(vec![size(px(10.), px(20.)); 20]),

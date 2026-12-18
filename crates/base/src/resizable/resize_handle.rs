@@ -1179,7 +1179,6 @@ mod tests {
         let show_overlay = Rc::new(Cell::new(false));
         let (view, cx) = cx.add_window_view({
             let show_overlay = show_overlay.clone();
-            let workbench_focus = workbench_focus.clone();
             let left_panel_focus = left_panel_focus.clone();
             let right_panel_focus = right_panel_focus.clone();
             let overlay_focus = overlay_focus.clone();
