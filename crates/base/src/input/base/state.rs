@@ -5001,11 +5001,21 @@ impl<M: InputModeKind> InputBaseState<M> {
             Cow::Borrowed(new_text)
         };
 
-        if self.is_single_line() && normalized.contains(['\n', '\r', '\t']) {
-            Cow::Owned(normalized.replace(['\n', '\r', '\t'], ""))
-        } else {
-            normalized
+        if !self.is_single_line() {
+            return normalized;
         }
+        // Single-char `contains` goes through memchr; the `['\n', '\r', '\t']`
+        // array pattern would scan byte by byte, which costs seconds on a
+        // multi-megabyte paste.
+        if !normalized.contains('\n') && !normalized.contains('\r') && !normalized.contains('\t') {
+            return normalized;
+        }
+        Cow::Owned(
+            normalized
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r' | '\t'))
+                .collect(),
+        )
     }
 
     pub(crate) fn is_valid_input(&self, new_text: &str, cx: &mut Context<Self>) -> bool {
