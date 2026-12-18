@@ -74,6 +74,115 @@ fn pattern_properties(query: &Query, pattern_index: usize) -> (i32, bool) {
     (priority, overlap)
 }
 
+/// The queries and query-derived indices of one language's highlighter,
+/// compiled once from a [`GrammarConfig`](super::registry::GrammarConfig)
+/// and shared by every highlighter of that language through the
+/// registry's cache.
+pub(crate) struct CompiledQueries {
+    query: Arc<Query>,
+    capture_names: Vec<SharedString>,
+    injections_query: Option<Arc<CompiledInjectionsQuery>>,
+    locals_pattern_index: usize,
+    highlights_pattern_index: usize,
+    non_local_variable_patterns: Vec<bool>,
+    local_scope_capture_index: Option<u32>,
+    local_def_capture_index: Option<u32>,
+    local_def_value_capture_index: Option<u32>,
+    local_ref_capture_index: Option<u32>,
+}
+
+/// Compile a configuration's highlight queries against its grammar: the
+/// concatenated locals and highlights queries with their pattern-index
+/// boundaries, the separately compiled injections query, and the capture
+/// indices of the local-variable protocol.
+///
+/// https://github.com/tree-sitter/tree-sitter/blob/v0.26.8/crates/highlight/src/highlight.rs#L339
+pub(crate) fn compile_queries(
+    config: &super::registry::GrammarConfig,
+    grammar: &tree_sitter::Language,
+) -> Result<CompiledQueries> {
+    // Concatenate the query strings, keeping track of the start offset of each section.
+    let mut query_source = String::new();
+    query_source.push_str(&config.injections);
+    let locals_query_offset = query_source.len();
+    query_source.push_str(&config.locals);
+    let highlights_query_offset = query_source.len();
+    query_source.push_str(&config.highlights);
+
+    // Construct a single query by concatenating the three query strings, but record the
+    // range of pattern indices that belong to each individual string.
+    let mut query = Query::new(grammar, &query_source).context("new query")?;
+
+    let mut locals_pattern_index = 0;
+    let mut highlights_pattern_index = 0;
+    for i in 0..(query.pattern_count()) {
+        let pattern_offset = query.start_byte_for_pattern(i);
+        if pattern_offset < highlights_query_offset {
+            if pattern_offset < highlights_query_offset {
+                highlights_pattern_index += 1;
+            }
+            if pattern_offset < locals_query_offset {
+                locals_pattern_index += 1;
+            }
+        }
+    }
+
+    let injections_query = CompiledInjectionsQuery::new(grammar, &config.injections).map(Arc::new);
+
+    // Injection layers are computed separately during parsing, so do not
+    // emit injection captures from the main highlight query.
+    for pattern_index in 0..locals_pattern_index {
+        query.disable_pattern(pattern_index);
+    }
+
+    // Find all of the highlighting patterns that are disabled for nodes that
+    // have been identified as local variables.
+    let non_local_variable_patterns = (0..query.pattern_count())
+        .map(|i| {
+            query
+                .property_predicates(i)
+                .iter()
+                .any(|(prop, positive)| !*positive && prop.key.as_ref() == "local")
+        })
+        .collect();
+
+    // Store the numeric ids for all of the special captures.
+    let mut local_def_capture_index = None;
+    let mut local_def_value_capture_index = None;
+    let mut local_ref_capture_index = None;
+    let mut local_scope_capture_index = None;
+    for (i, name) in query.capture_names().iter().enumerate() {
+        let i = Some(i as u32);
+        match *name {
+            "local.definition" => local_def_capture_index = i,
+            "local.definition-value" => local_def_value_capture_index = i,
+            "local.reference" => local_ref_capture_index = i,
+            "local.scope" => local_scope_capture_index = i,
+            _ => {}
+        }
+    }
+
+    // let highlight_indices = vec![None; query.capture_names().len()];
+    let capture_names = query
+        .capture_names()
+        .iter()
+        .map(|&name| SharedString::from(name.to_string()))
+        .collect();
+
+    Ok(CompiledQueries {
+        query: Arc::new(query),
+        capture_names,
+        injections_query,
+        locals_pattern_index,
+        highlights_pattern_index,
+        non_local_variable_patterns,
+        local_scope_capture_index,
+        local_def_capture_index,
+        local_def_value_capture_index,
+        local_ref_capture_index,
+    })
+}
+
 /// A compiled tree-sitter highlight query with pre-interned capture names and
 /// per-pattern metadata, shared across injection layers of the same language.
 struct CompiledHighlightQuery {
@@ -403,7 +512,10 @@ impl StyleScratch {
 #[allow(unused)]
 pub struct SyntaxHighlighter {
     language: SharedString,
-    query: Option<Query>,
+    /// The compiled highlight query, shared with the registry's cache
+    /// (tree-sitter's `Query` cannot be cloned, so every highlighter of
+    /// one language shares the one compile).
+    query: Option<Arc<Query>>,
     /// Pre-interned capture names for `query`, avoiding per-token string
     /// allocations in `match_styles` / `capture_names`.
     capture_names: Vec<SharedString>,
@@ -1262,9 +1374,51 @@ impl SyntaxHighlighter {
 
     /// Build the highlighter for the given language.
     ///
-    /// https://github.com/tree-sitter/tree-sitter/blob/v0.26.8/crates/highlight/src/highlight.rs#L339
+    /// The compiled queries come from the
+    /// [`LanguageRegistry`](super::registry::LanguageRegistry)'s cache, so
+    /// only the first highlighter of a language pays the compile.  A
+    /// registration that changes the language while this builds makes the
+    /// result stale for the registry the caller will read afterwards, and
+    /// can even make the compile itself fail (the old configuration's
+    /// queries need not fit the new grammar), so the build starts over —
+    /// error or not — while its generation moved under it.  Three
+    /// attempts: a registry that keeps changing under all of them is
+    /// served the last result rather than spun against.
     fn build_for_language(lang: &str) -> Result<Self> {
-        let Some(config) = LanguageRegistry::singleton().language(&lang) else {
+        let registry = LanguageRegistry::singleton();
+        for attempt in 0..3 {
+            // The generation is sampled before the configuration is
+            // read; a registration between the two leaves the pairing
+            // the post-build check below rejects, so the build starts
+            // over rather than caching a mismatched pair.
+            let generation = registry.generation();
+            let built = match Self::build_for_current(generation, lang, registry) {
+                Ok(built) => built,
+                // An error against a stable generation is the
+                // configuration's own (queries the grammar rejects, a
+                // language not registered); one that arrived while the
+                // generation moved may be the mismatch alone, worth
+                // another attempt before it is reported.
+                Err(error) => {
+                    if registry.generation() == generation || attempt == 2 {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
+            if registry.generation() == generation || attempt == 2 {
+                return Ok(built);
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    /// One build of [`Self::build_for_language`]: the configuration as
+    /// the registry holds it at `generation`, its queries compiled and
+    /// cached (or served from the cache) whatever the caller does with
+    /// the result.
+    fn build_for_current(generation: u64, lang: &str, registry: &LanguageRegistry) -> Result<Self> {
+        let Some(config) = registry.language(&lang) else {
             return Err(anyhow!(
                 "language {:?} is not registered in `LanguageRegistry`",
                 lang
@@ -1274,97 +1428,29 @@ impl SyntaxHighlighter {
         // Languages without a parser (neither a statically linked grammar nor a
         // registered parser factory) default to a highlighter that never parses
         // and creates no styles.
-        if !LanguageRegistry::singleton().has_parser(lang) {
+        if !registry.has_parser(lang) {
             return Ok(Self::build_inert(config.name));
         }
 
-        let (mut parser, grammar) = LanguageRegistry::singleton().parser(lang)?;
+        let (mut parser, grammar) = registry.parser(lang)?;
         parser
             .set_language(&grammar)
             .context("parse set_language")?;
 
-        // Concatenate the query strings, keeping track of the start offset of each section.
-        let mut query_source = String::new();
-        query_source.push_str(&config.injections);
-        let locals_query_offset = query_source.len();
-        query_source.push_str(&config.locals);
-        let highlights_query_offset = query_source.len();
-        query_source.push_str(&config.highlights);
-
-        // Construct a single query by concatenating the three query strings, but record the
-        // range of pattern indices that belong to each individual string.
-        let mut query = Query::new(&grammar, &query_source).context("new query")?;
-
-        let mut locals_pattern_index = 0;
-        let mut highlights_pattern_index = 0;
-        for i in 0..(query.pattern_count()) {
-            let pattern_offset = query.start_byte_for_pattern(i);
-            if pattern_offset < highlights_query_offset {
-                if pattern_offset < highlights_query_offset {
-                    highlights_pattern_index += 1;
-                }
-                if pattern_offset < locals_query_offset {
-                    locals_pattern_index += 1;
-                }
-            }
-        }
-
-        let injections_query =
-            CompiledInjectionsQuery::new(&grammar, &config.injections).map(Arc::new);
-
-        // Injection layers are computed separately during parsing, so do not
-        // emit injection captures from the main highlight query.
-        for pattern_index in 0..locals_pattern_index {
-            query.disable_pattern(pattern_index);
-        }
-
-        // Find all of the highlighting patterns that are disabled for nodes that
-        // have been identified as local variables.
-        let non_local_variable_patterns = (0..query.pattern_count())
-            .map(|i| {
-                query
-                    .property_predicates(i)
-                    .iter()
-                    .any(|(prop, positive)| !*positive && prop.key.as_ref() == "local")
-            })
-            .collect();
-
-        // Store the numeric ids for all of the special captures.
-        let mut local_def_capture_index = None;
-        let mut local_def_value_capture_index = None;
-        let mut local_ref_capture_index = None;
-        let mut local_scope_capture_index = None;
-        for (i, name) in query.capture_names().iter().enumerate() {
-            let i = Some(i as u32);
-            match *name {
-                "local.definition" => local_def_capture_index = i,
-                "local.definition-value" => local_def_value_capture_index = i,
-                "local.reference" => local_ref_capture_index = i,
-                "local.scope" => local_scope_capture_index = i,
-                _ => {}
-            }
-        }
-
-        // let highlight_indices = vec![None; query.capture_names().len()];
-        let capture_names = query
-            .capture_names()
-            .iter()
-            .map(|&name| SharedString::from(name.to_string()))
-            .collect();
-
+        let compiled = registry.compiled_queries(generation, &config, &grammar)?;
         Ok(Self {
-            language: config.name.clone(),
-            query: Some(query),
-            capture_names,
-            injections_query,
+            language: config.name,
+            query: Some(compiled.query.clone()),
+            capture_names: compiled.capture_names.clone(),
+            injections_query: compiled.injections_query.clone(),
 
-            locals_pattern_index,
-            highlights_pattern_index,
-            non_local_variable_patterns,
-            local_scope_capture_index,
-            local_def_capture_index,
-            local_def_value_capture_index,
-            local_ref_capture_index,
+            locals_pattern_index: compiled.locals_pattern_index,
+            highlights_pattern_index: compiled.highlights_pattern_index,
+            non_local_variable_patterns: compiled.non_local_variable_patterns.clone(),
+            local_scope_capture_index: compiled.local_scope_capture_index,
+            local_def_capture_index: compiled.local_def_capture_index,
+            local_def_value_capture_index: compiled.local_def_value_capture_index,
+            local_ref_capture_index: compiled.local_ref_capture_index,
             text: Rope::new(),
             parser,
             tree: None,
@@ -1377,7 +1463,11 @@ impl SyntaxHighlighter {
             has_guarded_pattern_layer: false,
             max_deferred_match_lead: 0,
             pending_dirty_ranges: Vec::new(),
-            registry_generation: LanguageRegistry::singleton().generation(),
+            // The sampled generation the queries were compiled under, not
+            // the current one: a registration that moved under the build's
+            // last attempt leaves the queries from the old configuration,
+            // whose layers must not be reused under the new generation.
+            registry_generation: generation,
             generation: AtomicU64::new(0),
             scratch: Mutex::default(),
         })
@@ -3321,7 +3411,7 @@ impl SyntaxHighlighter {
             return highlights;
         };
 
-        let Some(query) = &self.query else {
+        let Some(query) = self.query.as_deref() else {
             return highlights;
         };
 
@@ -3461,7 +3551,7 @@ impl SyntaxHighlighter {
         let Some(tree) = &self.tree else {
             return vec![(range.start..range.end, HighlightStyle::default())];
         };
-        let Some(query) = &self.query else {
+        let Some(query) = self.query.as_deref() else {
             return vec![(range.start..range.end, HighlightStyle::default())];
         };
 
@@ -3809,7 +3899,13 @@ fn sweep_resolved_styles(
     // same position and keeping input index order among ties.
     endpoints.sort_unstable();
 
-    sweep_sorted_captures(total_range, captures, palette, endpoints, captures.len() + 2)
+    sweep_sorted_captures(
+        total_range,
+        captures,
+        palette,
+        endpoints,
+        captures.len() + 2,
+    )
 }
 
 /// The sweep over already-sorted `endpoints` (the cached-hit path), resolving
