@@ -13300,6 +13300,76 @@ mod tests {
         }
     }
 
+    /// A long single-line value is shaped only around the visible columns, like a long
+    /// monospace row of a multi-line editor, while carets, hit testing and the scroll
+    /// extent keep exact cell geometry across the whole value.
+    #[gpui::test]
+    fn long_single_line_values_shape_only_their_visible_window(cx: &mut TestAppContext) {
+        let view = InputView::build(cx, |state| {
+            let mut long_lines = state.long_lines.borrow_mut();
+            long_lines.forced_advance = Some(px(8.));
+            long_lines.trust_shaped_windows = true;
+            drop(long_lines);
+            state
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        let ascii = "abcdefghij".repeat(1000);
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.set_value(ascii.as_str(), window, cx));
+        });
+        cx.run_until_parked();
+
+        let advance =
+            cx.update(|window, cx| input.read(cx).long_lines.borrow_mut().advance(window));
+        let advance = advance.expect("the forced test cell advance is used");
+
+        input.read_with(&cx, |state, _| {
+            let layout = state.last_layout.as_ref().unwrap();
+            let row_line = &layout.line(0).unwrap().wrapped_lines[0];
+            assert!(row_line.is_windowed(), "the single line should be windowed");
+            let shaped: usize = row_line.shaped_ranges().iter().map(|r| r.len()).sum();
+            assert!(shaped < 2_000, "shaped {shaped} bytes");
+            let columns = row_line.text.chars().count();
+            // Exact geometry far outside the shaped window.
+            assert_eq!(row_line.width, advance * columns as f32);
+            let (byte, _) = row_line.text.char_indices().nth(3_000).unwrap();
+            assert_eq!(row_line.x_for_index(byte), advance * 3_000.);
+            assert_eq!(row_line.closest_index_for_x(advance * 3_000.2), byte);
+            let longest = state.scroll_size.width;
+            assert!(
+                longest >= advance * 10_000.,
+                "scroll extent covers the whole value"
+            );
+        });
+
+        // Move the caret away and back to the end: the reveal must scroll to it,
+        // and the frame must shape the window around the caret.
+        let end = ascii.len();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range_with_direction(0..0, false, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range_with_direction(end..end, false, cx);
+                state.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            let layout = state.last_layout.as_ref().unwrap();
+            let row_line = &layout.line(0).unwrap().wrapped_lines[0];
+            let shaped = row_line.shaped_ranges();
+            assert!(
+                shaped.iter().any(|range| range.end == ascii.len()),
+                "the window follows the caret to the value's end: {shaped:?}"
+            );
+        });
+    }
+
     #[gpui::test]
     fn test_add_selection(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
