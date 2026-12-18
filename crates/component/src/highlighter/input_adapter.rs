@@ -214,19 +214,21 @@ impl InputHighlighter for TreeSitterInputHighlighter {
     /// otherwise drive it: the text is adopted without parsing and the
     /// background parse starts immediately (a buffer's first parse skips the
     /// edit debounce), so the editor's first frame finds a highlighter
-    /// installed and skips its own synchronous attempt.
+    /// installed and skips its own synchronous attempt. Always engaged: a
+    /// parse has landed, is in flight, or starts here.
     fn start_background_parse(
         &mut self,
         text: &Rope,
         folding: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<EditorState>,
-    ) {
+    ) -> bool {
         if self.parsed.get() || self.parse_task.borrow().is_some() {
-            return;
+            return true;
         }
         self.inner.borrow_mut().edit_tree(None, text);
         self.finish_update(false, text, folding, window, cx);
+        true
     }
 
     fn update(
@@ -646,8 +648,41 @@ mod tests {
                 _: bool,
                 _: &mut Window,
                 _: &mut gpui::Context<EditorState>,
-            ) {
+            ) -> bool {
                 self.started.set(true);
+                true
+            }
+        }
+
+        /// A highlighter with no background start of its own: it inherits
+        /// the trait's default, which declines the parse.
+        struct SyncOnlyHighlighter {
+            updated: std::rc::Rc<std::cell::Cell<bool>>,
+        }
+
+        impl gpui_base::input::InputHighlighter for SyncOnlyHighlighter {
+            fn language(&self) -> gpui::SharedString {
+                "sync-only".into()
+            }
+            fn update(
+                &mut self,
+                _: Option<gpui_base::input::InputEdit>,
+                _: &ropey::Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut gpui::Context<EditorState>,
+            ) {
+                self.updated.set(true);
+            }
+            fn styles(
+                &self,
+                _: &std::ops::Range<usize>,
+                _: &dyn gpui_base::input::HighlightStyleResolver,
+            ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+                Vec::new()
+            }
+            fn fold_ranges(&self, _: &ropey::Rope) -> Vec<gpui_base::input::FoldRange> {
+                Vec::new()
             }
         }
 
@@ -691,6 +726,46 @@ mod tests {
             assert!(
                 !updated.get(),
                 "no drawn frame drove the highlighter synchronously"
+            );
+        }
+
+        /// A highlighter that declines the background start (the trait's
+        /// default) keeps the render's synchronous first parse: the kick
+        /// removes the highlighter it installed, so the first render drives
+        /// it exactly as without the kick, rather than leaving a buffer no
+        /// path ever parses.
+        #[gpui::test]
+        fn a_highlighter_that_declines_the_background_start_still_parses_in_the_first_render(
+            cx: &mut TestAppContext,
+        ) {
+            let updated = std::rc::Rc::new(std::cell::Cell::new(false));
+            let spy_updated = updated.clone();
+            cx.update(crate::init);
+            let (harness, cx) = cx.add_window_view(move |window, cx| {
+                let state = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("sync-only")
+                        .default_value("int main() {\n    return 0;\n}\n")
+                });
+                state.update(cx, |state, cx| {
+                    state.set_highlighter_factory(
+                        std::rc::Rc::new(move |_| {
+                            Some(Box::new(SyncOnlyHighlighter {
+                                updated: spy_updated.clone(),
+                            })
+                                as Box<dyn gpui_base::input::InputHighlighter>)
+                        }),
+                        cx,
+                    );
+                });
+                state.update(cx, |state, cx| state.start_first_parse(window, cx));
+                Harness { state }
+            });
+            cx.update(|_, cx| harness.read(cx).state.clone());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                updated.get(),
+                "the first render drove the highlighter that declined the background start"
             );
         }
 

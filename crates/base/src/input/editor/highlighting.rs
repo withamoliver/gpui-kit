@@ -84,16 +84,21 @@ pub trait InputHighlighter {
     /// the render's own first-parse drive finds a highlighter installed and
     /// skips its synchronous attempt.
     ///
-    /// The default does nothing: a buffer whose first parse was never started
-    /// this way keeps the render's synchronous first parse, under its budget.
+    /// Returns whether the highlighter took the parse over: `true` when a
+    /// first parse has landed, is in flight, or was started here. The
+    /// default returns `false` — a highlighter that does not implement this
+    /// keeps the render's synchronous first parse, which
+    /// [`EditorState::start_first_parse`] restores by removing a highlighter
+    /// whose start returned `false`.
     fn start_background_parse(
         &mut self,
         text: &Rope,
         folding: bool,
         window: &mut Window,
         cx: &mut Context<EditorState>,
-    ) {
+    ) -> bool {
         let _ = (text, folding, window, cx);
+        false
     }
 }
 

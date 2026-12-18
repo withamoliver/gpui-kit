@@ -357,8 +357,11 @@ impl EditorState {
     /// coloured, or it is in flight and the colours land when it does.
     ///
     /// Nothing happens when the buffer has already parsed (synchronously or
-    /// from the background), or has no language. Without this call the first
-    /// parse keeps its place in the editor's first render, under its budget.
+    /// from the background), or has no language. A highlighter that does not
+    /// take over the first parse (the trait method's default) is removed
+    /// again, so the first render drives it exactly as without this call;
+    /// without this call the first parse keeps its place in the editor's
+    /// first render, under its budget.
     pub fn start_first_parse(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         let LayoutMode::CodeEditor {
             language,
@@ -375,9 +378,18 @@ impl EditorState {
         }
         let text = self.text.clone();
         let folding = *folding;
-        let mut highlighter = highlighter.borrow_mut();
-        if let Some(highlighter) = highlighter.as_mut() {
-            highlighter.start_background_parse(&text, folding, window, cx);
+        let started = {
+            let mut highlighter = highlighter.borrow_mut();
+            let Some(highlighter) = highlighter.as_mut() else {
+                return;
+            };
+            highlighter.start_background_parse(&text, folding, window, cx)
+        };
+        if !started {
+            // The highlighter did not take the parse over: leave the buffer
+            // to the first render's own drive, which an installed highlighter
+            // would suppress.
+            *highlighter.borrow_mut() = None;
         }
     }
 
