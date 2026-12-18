@@ -113,7 +113,7 @@ pub use editor::{Editor, EditorLineNumberRenderer, EditorState};
 pub use highlighting::{
     DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver,
     InputEditorStyle, InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver,
-    SyntaxContext, SyntaxContextProvider,
+    SyntaxContext, SyntaxContextProvider, set_default_highlighter_factory,
 };
 pub use indent::TabSize;
 pub use input::{Input, InputState};

@@ -1,6 +1,6 @@
-use std::{ops::Range, rc::Rc, sync::Arc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
-use gpui::{AnyElement, Context, HighlightStyle, Hsla, SharedString, Window};
+use gpui::{AnyElement, App, Context, Global, HighlightStyle, Hsla, SharedString, Window};
 use ropey::Rope;
 
 use super::{EditorState, FoldRange, InputEdit};
@@ -75,6 +75,52 @@ pub trait InputHighlighter {
         let _ = range;
         self.fold_ranges(text)
     }
+
+    /// Start the buffer's first parse in the background, before the editor's
+    /// first frame. An application that knows a buffer is about to be shown
+    /// calls this when it sets the text (see [`EditorState::start_first_parse`]);
+    /// by the time the first frame renders, the parse is either landed — so
+    /// the frame is coloured without any synchronous work — or in flight, and
+    /// the render's own first-parse drive finds a highlighter installed and
+    /// skips its synchronous attempt.
+    ///
+    /// The default does nothing: a buffer whose first parse was never started
+    /// this way keeps the render's synchronous first parse, under its budget.
+    fn start_background_parse(
+        &mut self,
+        text: &Rope,
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let _ = (text, folding, window, cx);
+    }
+}
+
+/// The application's default [`InputHighlighterFactory`], installed once by
+/// the UI crate at start-up. Base falls back to it when an editor state
+/// carries no factory of its own — which is the case until the component's
+/// first render installs one — so a first parse can start before any frame.
+#[derive(Default)]
+struct DefaultHighlighterFactory(RefCell<Option<InputHighlighterFactory>>);
+
+impl Global for DefaultHighlighterFactory {}
+
+/// Install the application's default highlighter factory, the one editor
+/// states use when nothing more specific was set on them. The kit's UI crate
+/// calls this at start-up with its parser's adapter; existing editors pick
+/// the factory up on their next parse.
+pub fn set_default_highlighter_factory(factory: InputHighlighterFactory, cx: &mut App) {
+    cx.default_global::<DefaultHighlighterFactory>()
+        .0
+        .borrow_mut()
+        .replace(factory);
+}
+
+/// The installed default factory, if start-up set one.
+pub(crate) fn default_highlighter_factory(cx: &App) -> Option<InputHighlighterFactory> {
+    cx.try_global::<DefaultHighlighterFactory>()
+        .and_then(|global| global.0.borrow().clone())
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;

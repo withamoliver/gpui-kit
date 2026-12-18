@@ -2,7 +2,7 @@ use crate::input::InputModeKind;
 use std::rc::Rc;
 use std::{cell::RefCell, ops::Range};
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use ropey::Rope;
 
 use super::DisplayMap;
@@ -303,7 +303,7 @@ impl LayoutMode {
                 if !update.force && highlighter.borrow().is_some() {
                     return;
                 }
-                if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language) {
+                if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language, cx) {
                     return;
                 }
 
@@ -339,7 +339,7 @@ impl LayoutMode {
         else {
             return;
         };
-        if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language) {
+        if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language, cx) {
             return;
         }
         M::drive_highlighter_batch(highlighter, edits, *folding, window, cx);
@@ -394,17 +394,24 @@ impl LayoutMode {
 }
 
 /// Create the highlighter from the factory if there is none yet. Returns
-/// whether one is installed.
-fn ensure_highlighter(
+/// whether one is installed. A state without its own factory falls back to
+/// the application's default ([`crate::input::set_default_highlighter_factory`]),
+/// which start-up installs — before that, or with none, there is no
+/// highlighting.
+pub(super) fn ensure_highlighter(
     highlighter: &RefCell<Option<Box<dyn InputHighlighter>>>,
     highlighter_factory: Option<&InputHighlighterFactory>,
     language: &EditorLanguage,
+    cx: &App,
 ) -> bool {
     let mut highlighter = highlighter.borrow_mut();
-    if highlighter.is_none()
-        && let Some(factory) = highlighter_factory
-    {
-        *highlighter = factory(&language.name());
+    if highlighter.is_none() {
+        let factory = highlighter_factory
+            .cloned()
+            .or_else(|| super::highlighting::default_highlighter_factory(cx));
+        if let Some(factory) = factory {
+            *highlighter = factory(&language.name());
+        }
     }
     highlighter.is_some()
 }

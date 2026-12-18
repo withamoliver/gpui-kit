@@ -3,7 +3,11 @@ use gpui::{
     SharedString, Stateful, TextRun, TextStyle, View, ViewElement, Window, px,
 };
 
-use super::{EditorMode, InputBaseState, InputModeKind, element::LINE_NUMBER_RIGHT_MARGIN};
+use super::{
+    EditorMode, InputBaseState, InputModeKind,
+    element::LINE_NUMBER_RIGHT_MARGIN,
+    mode::{LayoutMode, ensure_highlighter},
+};
 
 /// Supplies computed line-number geometry and glyphs for a single rendered frame.
 ///
@@ -342,6 +346,39 @@ impl EditorState {
     /// The LSP providers, mutably. Configure the providers through this.
     pub fn lsp_mut(&mut self) -> &mut super::Lsp {
         &mut self.extras.lsp
+    }
+
+    /// Start this buffer's first syntax parse in the background, now, before
+    /// the editor's first frame. An application that knows a buffer is about
+    /// to be shown — a file view handed its text, a preview about to open —
+    /// calls this when it sets the text; the parse then runs while the rest
+    /// of the view is built, and the frame that first draws the editor pays
+    /// no synchronous parse: either the tree has landed and the frame is
+    /// coloured, or it is in flight and the colours land when it does.
+    ///
+    /// Nothing happens when the buffer has already parsed (synchronously or
+    /// from the background), or has no language. Without this call the first
+    /// parse keeps its place in the editor's first render, under its budget.
+    pub fn start_first_parse(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let LayoutMode::CodeEditor {
+            language,
+            highlighter,
+            highlighter_factory,
+            folding,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language, cx) {
+            return;
+        }
+        let text = self.text.clone();
+        let folding = *folding;
+        let mut highlighter = highlighter.borrow_mut();
+        if let Some(highlighter) = highlighter.as_mut() {
+            highlighter.start_background_parse(&text, folding, window, cx);
+        }
     }
 
     /// Syntax context at `offset`, or `Code` when the language has no provider.

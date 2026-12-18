@@ -70,4 +70,12 @@ pub use textarea::Textarea;
 
 pub(crate) fn init(cx: &mut gpui::App) {
     language_config::init(cx);
+    // The editor states built before a component's first render carry no
+    // factory of their own; the tree-sitter adapter installed here as the
+    // default is what lets a first parse start before that render (see
+    // `EditorState::start_first_parse`).
+    gpui_base::input::set_default_highlighter_factory(
+        crate::highlighter::input_highlighter_factory(),
+        cx,
+    );
 }

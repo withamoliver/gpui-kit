@@ -210,6 +210,25 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         self.inner.borrow().language().clone()
     }
 
+    /// A first parse started this way never touches the render that would
+    /// otherwise drive it: the text is adopted without parsing and the
+    /// background parse starts immediately (a buffer's first parse skips the
+    /// edit debounce), so the editor's first frame finds a highlighter
+    /// installed and skips its own synchronous attempt.
+    fn start_background_parse(
+        &mut self,
+        text: &Rope,
+        folding: bool,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<EditorState>,
+    ) {
+        if self.parsed.get() || self.parse_task.borrow().is_some() {
+            return;
+        }
+        self.inner.borrow_mut().edit_tree(None, text);
+        self.finish_update(false, text, folding, window, cx);
+    }
+
     fn update(
         &mut self,
         edit: Option<BaseInputEdit>,
@@ -519,6 +538,29 @@ mod tests {
             (state, cx)
         }
 
+        /// An editor whose first parse was started before any frame drew —
+        /// the kick an application gives a buffer it is about to show, as
+        /// the window is built (before the first draw the window open
+        /// performs).
+        fn prefetched_editor<'a>(
+            cx: &'a mut TestAppContext,
+            text: String,
+        ) -> (Entity<EditorState>, &'a mut VisualTestContext) {
+            cx.update(crate::init);
+            let (harness, cx) = cx.add_window_view(move |window, cx| {
+                let state = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("c")
+                        .folding(true)
+                        .default_value(text)
+                });
+                state.update(cx, |state, cx| state.start_first_parse(window, cx));
+                Harness { state }
+            });
+            let state = cx.update(|_, cx| harness.read(cx).state.clone());
+            (state, cx)
+        }
+
         /// `count` three-line C functions, each one foldable node.  1,100 of
         /// them (~42 KB) parse in ~5 ms, inside the first-parse budget but
         /// past the 2 ms edit budget; 6,300 (~240 KB, under the 256 KB
@@ -562,6 +604,110 @@ mod tests {
             assert!(
                 !folds.is_empty(),
                 "the sync parse completed in the first frame"
+            );
+        }
+
+        /// A highlighter that records which of its drives ran — the
+        /// synchronous `update` a first render performs, or the background
+        /// start a prefetch performs — and answers with no parsing of its
+        /// own.
+        struct SpyHighlighter {
+            updated: std::rc::Rc<std::cell::Cell<bool>>,
+            started: std::rc::Rc<std::cell::Cell<bool>>,
+        }
+
+        impl gpui_base::input::InputHighlighter for SpyHighlighter {
+            fn language(&self) -> gpui::SharedString {
+                "spy".into()
+            }
+            fn update(
+                &mut self,
+                _: Option<gpui_base::input::InputEdit>,
+                _: &ropey::Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut gpui::Context<EditorState>,
+            ) {
+                self.updated.set(true);
+            }
+            fn styles(
+                &self,
+                _: &std::ops::Range<usize>,
+                _: &dyn gpui_base::input::HighlightStyleResolver,
+            ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+                Vec::new()
+            }
+            fn fold_ranges(&self, _: &ropey::Rope) -> Vec<gpui_base::input::FoldRange> {
+                Vec::new()
+            }
+            fn start_background_parse(
+                &mut self,
+                _: &ropey::Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut gpui::Context<EditorState>,
+            ) {
+                self.started.set(true);
+            }
+        }
+
+        /// An editor whose first parse was prefetched renders without ever
+        /// driving its highlighter synchronously: the kick started the
+        /// background parse, and the first render's own first-parse drive
+        /// finds a highlighter installed and skips its synchronous attempt.
+        #[gpui::test]
+        fn a_prefetched_first_render_performs_no_synchronous_parse(cx: &mut TestAppContext) {
+            let updated = std::rc::Rc::new(std::cell::Cell::new(false));
+            let started = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (spy_updated, spy_started) = (updated.clone(), started.clone());
+            cx.update(crate::init);
+            let (harness, cx) = cx.add_window_view(move |window, cx| {
+                let state = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("spy")
+                        .default_value("int main() {\n    return 0;\n}\n")
+                });
+                state.update(cx, |state, cx| {
+                    state.set_highlighter_factory(
+                        std::rc::Rc::new(move |_| {
+                            Some(Box::new(SpyHighlighter {
+                                updated: spy_updated.clone(),
+                                started: spy_started.clone(),
+                            })
+                                as Box<dyn gpui_base::input::InputHighlighter>)
+                        }),
+                        cx,
+                    );
+                });
+                state.update(cx, |state, cx| state.start_first_parse(window, cx));
+                Harness { state }
+            });
+            cx.update(|_, cx| harness.read(cx).state.clone());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                started.get(),
+                "the kick started the buffer's first parse in the background"
+            );
+            assert!(
+                !updated.get(),
+                "no drawn frame drove the highlighter synchronously"
+            );
+        }
+
+        /// A first parse started before the first frame (`start_first_parse`)
+        /// runs in the background and reports its folds from there: the
+        /// window's own opening parks the executor, the parse the kick
+        /// started lands during it, and the folds arrive without any drawn
+        /// frame parsing (the render's synchronous attempt is the one the
+        /// spy test above shows never runs).
+        #[gpui::test]
+        fn a_prefetched_first_parse_reports_its_folds_from_the_background(cx: &mut TestAppContext) {
+            let (editor, cx) = prefetched_editor(cx, functions(1100));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let folds = cx.update(|_, cx| editor.read(cx).fold_candidates().to_vec());
+            assert!(
+                !folds.is_empty(),
+                "the prefetched parse landed while the window opened"
             );
         }
 
