@@ -303,6 +303,11 @@ impl SyntaxColors {
         } else {
             None
         }
+
+        // Note: unlike `registry::SyntaxColors::style`, this stub does
+        // not resolve unset vocabulary names to a plain style — the
+        // stub path highlights with syntect, whose themes carry their
+        // own complete name mappings.
     }
 
     pub fn style_for_index(&self, index: usize) -> Option<HighlightStyle> {
