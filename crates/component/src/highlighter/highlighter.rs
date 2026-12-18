@@ -464,6 +464,11 @@ struct StyleCapture {
     /// identical-range tie against the host language's capture (the deeper
     /// layer, as tree-sitter-highlight resolves it).
     injected: bool,
+    /// The capture node's start in the text, before the clipping to the
+    /// requested range: the innermost-wins ordering reads this, not the
+    /// clipped `range.start` — two captures that begin above the viewport
+    /// both clip to its start, and their real nesting must still decide.
+    node_start: usize,
 }
 
 /// Reusable scratch buffers and theme-independent last-viewport capture cache
@@ -3656,6 +3661,7 @@ impl SyntaxHighlighter {
                 };
 
                 let node_range = cap.node.start_byte()..cap.node.end_byte();
+                let node_start = node_range.start;
 
                 let Some(clipped) = clip_highlight_range(&mut boundary, node_range, range) else {
                     continue;
@@ -3675,6 +3681,7 @@ impl SyntaxHighlighter {
                     overlap,
                     pattern: query_match.pattern_index as u32,
                     injected: false,
+                    node_start,
                 });
             }
         }
@@ -3736,6 +3743,7 @@ impl SyntaxHighlighter {
 
                     for cap in m.captures() {
                         let node_range = cap.node.start_byte()..cap.node.end_byte();
+                        let node_start = node_range.start;
                         if !allow_overlapping_captures && node_range.start < last_end {
                             continue;
                         }
@@ -3767,6 +3775,7 @@ impl SyntaxHighlighter {
                             overlap: allow_overlapping_captures,
                             pattern: m.pattern_index as u32,
                             injected: true,
+                            node_start,
                         });
                     }
                 }
@@ -3960,10 +3969,18 @@ fn sweep_sorted_captures(
     merged
 }
 
-/// The style of one atomic region: the winner among the active captures
-/// — the mapped one with the highest `priority`, then the latest start,
-/// then the last pattern, injected layers over the host — with the styles
-/// of the active `highlight.allow-overlap` captures combined under it.
+/// The style of one atomic region: the winner among the active
+/// captures — the mapped, competing one with the highest `priority`,
+/// then the latest node start, then the last pattern, injected layers
+/// over the host — with the styles of the active
+/// `highlight.allow-overlap` captures combined under it.
+///
+/// An `allow-overlap` capture never competes for the winner, whichever
+/// way it nests: the pattern's captures combine with the resolved
+/// winner instead of displacing it, so an overlap capture inside a
+/// normal one keeps the enclosing capture's style (markdown's emphasis
+/// inside a link text keeps the link colour) exactly as an enclosing
+/// overlap capture adds itself to an inner normal one.
 fn resolved_region_style(
     captures: &[StyleCapture],
     palette: &[Option<HighlightStyle>],
@@ -3972,11 +3989,11 @@ fn resolved_region_style(
     let winner = active
         .iter()
         .copied()
-        .filter(|&ix| palette[captures[ix].slot as usize].is_some())
+        .filter(|&ix| !captures[ix].overlap && palette[captures[ix].slot as usize].is_some())
         .max_by_key(|&ix| {
             (
                 captures[ix].priority,
-                captures[ix].range.start,
+                captures[ix].node_start,
                 captures[ix].injected,
                 captures[ix].pattern,
             )
@@ -3984,7 +4001,7 @@ fn resolved_region_style(
     let mut combined = HighlightStyle::default();
     for &ix in active {
         let capture = &captures[ix];
-        if capture.overlap && Some(ix) != winner {
+        if capture.overlap {
             if let Some(style) = &palette[capture.slot as usize] {
                 merge_highlight_style(&mut combined, style);
             }
@@ -4037,12 +4054,15 @@ mod tests {
 
     /// A capture as the resolution tests write it: a range, the style the
     /// resolver returned for its name (absent when it returned none), and
-    /// the pattern metadata the sweep resolves by.
+    /// the pattern metadata the sweep resolves by.  `node_start` defaults
+    /// to the range's start; a capture clipped to the range under test
+    /// carries the start it really begins at.
     struct ResolvedCapture {
         range: Range<usize>,
         style: Option<HighlightStyle>,
         priority: i32,
         overlap: bool,
+        node_start: usize,
     }
 
     /// Resolve test captures through the sweep the way `styles()` does:
@@ -4068,6 +4088,7 @@ mod tests {
                     // the vec index stands in for the pattern index.
                     pattern: ix as u32,
                     injected: false,
+                    node_start: capture.node_start,
                 }
             })
             .collect();
@@ -4077,6 +4098,7 @@ mod tests {
 
     fn capture(range: Range<usize>, style: Option<HighlightStyle>) -> ResolvedCapture {
         ResolvedCapture {
+            node_start: range.start,
             range,
             style,
             priority: DEFAULT_CAPTURE_PRIORITY,
@@ -5095,6 +5117,65 @@ $x = 1;
             "the ranges cover the whole region: {styles:?}"
         );
         assert_eq!(styles.last().unwrap().1, clean);
+    }
+
+    /// An `allow-overlap` capture nested inside a normal one does not
+    /// displace it: the overlap capture combines with the normal
+    /// capture's resolved style whichever way the two nest, so markdown's
+    /// emphasis inside a link text keeps the link colour and adds its
+    /// own.
+    #[test]
+    fn test_an_overlap_enabled_capture_inside_a_normal_one_keeps_it() {
+        let mut bold = HighlightStyle::default();
+        bold.font_weight = Some(gpui::FontWeight::BOLD);
+        let green = color_style(gpui::green());
+
+        // The normal capture wraps the overlap-enabled one: the link's
+        // colour stays under the emphasis's weight.
+        let styles = resolve_styles(
+            &(0..12),
+            vec![
+                capture(2..10, Some(green)),
+                overlapping_capture(4..6, Some(bold)),
+            ],
+        );
+        let nested = styles
+            .iter()
+            .find(|(range, _)| *range == (4..6))
+            .expect("the inner region is its own range");
+        assert_eq!(nested.1.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(nested.1.color, Some(gpui::green()));
+        let outer = styles
+            .iter()
+            .find(|(range, _)| *range == (2..4))
+            .expect("the outer region is its own range");
+        assert_eq!(outer.1.color, Some(gpui::green()));
+        assert_eq!(outer.1.font_weight, None);
+    }
+
+    /// The innermost capture is decided by where the capture nodes begin,
+    /// not by the clipped range the sweep paints: two captures that begin
+    /// above the requested range both clip to its start, and their real
+    /// nesting — not the pattern order — must still decide which is
+    /// innermost.
+    #[test]
+    fn test_innermost_is_decided_before_clipping() {
+        let red = color_style(gpui::red());
+        let clean = HighlightStyle::default();
+
+        // Both captures are clipped to 5.. from starts above it; the
+        // later-pushed capture is the OUTER one (it begins at 0, the
+        // inner begins at 2), so the pattern-order tie-break alone would
+        // crown the outer one.
+        let outer = ResolvedCapture {
+            node_start: 0,
+            ..capture(5..10, Some(red))
+        };
+        let inner = ResolvedCapture {
+            node_start: 2,
+            ..capture(5..8, Some(clean))
+        };
+        assert_resolve_styles(5..10, vec![inner, outer], vec![(5..8, clean), (8..10, red)]);
     }
 
     /// Overlapping captures resolve through a real grammar the way the

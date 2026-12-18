@@ -655,17 +655,23 @@ impl LanguageRegistry {
 
     /// Whether `name`'s highlight queries are compiled and current: a
     /// build of the language's first highlighter compiles them, and a
-    /// changed registration drops them.  The queries are held under the
-    /// configuration's name, and an entry is served only to the
-    /// configuration it was compiled from, so registration keys that
-    /// share a name with different configurations each keep their own.
+    /// changed registration drops them.  The name is resolved the way
+    /// [`Self::language`] resolves it (aliases included), and an entry
+    /// is served only to the configuration it was compiled from, so
+    /// registration keys that share a name with different
+    /// configurations each keep their own.
     #[must_use]
     pub fn has_compiled_queries(&self, name: &str) -> bool {
+        let Some(config) = self.language(name) else {
+            return false;
+        };
         let cache = self.compiled_queries.lock().unwrap();
         let generation = self.generation();
-        cache
-            .get(name)
-            .is_some_and(|entries| entries.iter().any(|tagged| tagged.generation == generation))
+        cache.get(&config.name).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|tagged| tagged.generation == generation && tagged.config == config)
+        })
     }
 
     /// Drops every compiled highlight query, so the next highlighter of
@@ -1098,6 +1104,25 @@ mod query_cache_tests {
         assert!(
             !registry.has_compiled_queries("c-query-cache-test"),
             "the clear dropped them"
+        );
+    }
+
+    /// The introspection resolves the name the way `language` does: an
+    /// alias of a registered configuration reports that configuration's
+    /// queries, not the raw key's.
+    #[test]
+    fn compiled_queries_are_visible_through_an_alias() {
+        let registry = registry();
+        let config = config();
+        registry.register("c-query-cache-alias", &config);
+        let _ = compiled(&registry);
+        assert!(
+            registry.has_compiled_queries("c-query-cache-alias"),
+            "the alias key reports the compiled queries"
+        );
+        assert!(
+            !registry.has_compiled_queries("a-name-never-registered"),
+            "an unregistered name reports nothing"
         );
     }
 
