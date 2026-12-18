@@ -3332,6 +3332,32 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         );
 
         if is_single_line {
+            // A long value is shaped one window at a time, like a long monospace
+            // row of a multi-line editor: the cell index keeps exact geometry for
+            // the unshaped bytes, so carets, selections and hit testing still work
+            // over the whole value. Short, proportional or off-grid values (and
+            // masked ones, which `text_window` excludes) fall through to shaping
+            // the whole line.
+            if let Some(visible) = text_window
+                && let Some(line) = Self::layout_windowed_line(
+                    state,
+                    display_text,
+                    last_layout,
+                    WindowedLine {
+                        visible_index: 0,
+                        buffer_line: 0,
+                        visible,
+                        run_offset: 0,
+                    },
+                    &RunIndex::new(runs),
+                    font_size,
+                    bg_segments,
+                    whitespace_indicators.clone(),
+                    window,
+                )
+            {
+                return vec![line];
+            }
             let text: SharedString = display_text.to_string().into();
             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
@@ -3647,8 +3673,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         text_width: Pixels,
         window: &Window,
     ) -> Option<Range<Pixels>> {
-        let eligible = state.is_multi_line()
-            && !state.soft_wrap
+        // A single-line input never wraps, so its one row is windowed like the
+        // unwrapped rows of a multi-line editor.
+        let eligible = (state.is_single_line() || (state.is_multi_line() && !state.soft_wrap))
             && !state.masked
             && !state.tokens_visible()
             && state.text_align == TextAlign::Left
