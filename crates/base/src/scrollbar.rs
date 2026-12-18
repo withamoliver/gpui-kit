@@ -3474,7 +3474,6 @@ mod tests {
         handle.set_offset(point(px(-400.), px(0.)));
         let thumb = Rc::new(Cell::new(Bounds::default()));
         let (_, cx) = cx.add_window_view({
-            let handle = handle.clone();
             let thumb = thumb.clone();
             move |_, _| Root { handle, thumb }
         });

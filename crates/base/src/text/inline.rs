@@ -2416,7 +2416,7 @@ mod row_selection_tests {
                         let y = origin.y + line_height * (row as f32 + 0.5);
                         let before = point(origin.x - px(4.), y);
                         let after = point(origin.x + px(wrap_width + 40.), y);
-                        let expected = text[range.clone()].trim_end_matches('\n');
+                        let expected = text[range].trim_end_matches('\n');
                         for (start, end) in [(before, after), (after, before)] {
                             for selection in [
                                 project_selection(text, &layout, None, start, end),
