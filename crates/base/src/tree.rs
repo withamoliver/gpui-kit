@@ -3,7 +3,7 @@ use gpui::StatefulInteractiveElement as _;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Render, RenderOnce,
     SharedString, StyleRefinement, Styled, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder as _, uniform_list,
@@ -556,6 +556,13 @@ impl Render for TreeState {
 /// content from [`Tree::item`] run first, so they still see the previous
 /// selection. To drag entries, use `on_drag` on that content: a press that
 /// starts a drag is not a click.
+///
+/// The state's view is embedded through the view cache, so its visible
+/// rows are re-rendered only when the state is notified (its items,
+/// selection or right-clicked entry changed), not on every redraw of the
+/// window that holds it. Content that reads live state beyond the tree's
+/// own — an icon showing a connection's state, say — must notify the
+/// state when that state changes, or the rows keep what they drew.
 #[derive(IntoElement)]
 pub struct Tree {
     id: ElementId,
@@ -629,7 +636,7 @@ impl RenderOnce for Tree {
             .on_action(window.listener_for(&self.state, TreeState::on_action_right))
             .on_action(window.listener_for(&self.state, TreeState::on_action_up))
             .on_action(window.listener_for(&self.state, TreeState::on_action_down))
-            .child(self.state)
+            .child(AnyView::from(self.state.clone()).cached(StyleRefinement::default().size_full()))
             .refine_style(&self.style)
     }
 }
